@@ -11,7 +11,8 @@ default-run = "deckcraft"
 workspace = true
 
 [features]
-default = []
+default = ["collab"]
+# Gate-only: the proof branch builds the room by default so CI compiles it.
 # The in-process collaboration room and the participants pane. Native only: the adapter is not a
 # wasm crate. Off by default, so an ordinary build is the single-user editor unchanged.
 collab = ["dep:deckcraft-collab-adapter"]
