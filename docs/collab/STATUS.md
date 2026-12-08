@@ -130,3 +130,26 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
   the tombstone lookup; fixed above and re-gated on the code head.
 - **Next.** The CRDT `Texts` contract behind the offset address, then undo/redo, the scope-lock
   table, the presence transport and the host bridge — the order in `adapters.md`.
+
+## 2026-12-08 — #2790 AGENTS sync: the base merge is the only missing step
+
+- **Target** storytold/deckcraft#2790 (`chore/app-agents-bb36ef2` → `main`), head `c71f8b4d`:
+  one conflict path (`AGENTS.md`), canon block `bb36ef2` `sha256=e2fbfb38`, `+7/−7` vs
+  `origin/main:AGENTS.md`. `craft-contrib` HEAD `667d5fb` carries the same digest, so the PR forwards.
+- **Literal rebuild measured wrong.** On `fork/main dcc39cb3` the head gains modify/delete
+  conflicts on `crates/hevc/src/filter.rs` and `crates/pptx/src/opc.rs` — the base lint fix
+  `31a349bf` edits files `origin/main` deleted — and the `AGENTS.md` conflict survives
+  (merge base stays `48e22031`). Candidate: 3 conflicts. Rejected; branch left on `c71f8b4d`.
+- **Correct rebuild is clean but unpushable.** Head from `origin/main 680f2bb9` plus the block
+  (`83421aab`, 1 file, `+7/−7`) gives `git merge-tree` **0 conflicts**; fork push and
+  `PUT .../update-branch` both return `refusing to allow an OAuth App ... workflow
+  '.github/workflows/actions.lock' without 'workflow' scope`. Token `copoka` scopes: `repo,
+  read:org, gist`; the SSH keys are deploy keys and are refused.
+- **Alignment proof.** A head with `AGENTS.md = origin/main:AGENTS.md` (`59d27281`) made
+  #2790 `MERGEABLE` with an empty diff: the missing step is exactly "merge the base", and that
+  is the blocked step. Head restored to `c71f8b4d` (sync content kept, `CONFLICTING`).
+- **Delivery.** #2790 stays `CONFLICTING` (one file, best pushable form); fork PR
+  `copoka/deckcraft#1` is `MERGEABLE` with `house-rules` SUCCESS (`gate` red is the old-base
+  lint artifact, fixed on `dcc39cb3`). Ready commit `83421aab`, patch and push command:
+  `cabinet-office/.craft/artifacts/20261208/deckcraft-2790-handoff.md`. Needs a `workflow`-scoped token.
+- This entry lives on `docs/status-20261208`; PR #2791 (`collab/adapter-increment1`) is untouched at `77f2dc55`.
