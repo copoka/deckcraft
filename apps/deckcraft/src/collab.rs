@@ -413,6 +413,7 @@ fn adopt_document(app: &mut SlideApp, document: &Arc<Presentation>) {
 
 /// The transport's link status in the panel's own vocabulary. A fatal error and a reconnect both
 /// leave the room readable; only `Off` means collaboration is not on for this document.
+#[allow(dead_code)]
 fn link_state(status: &LinkStatus) -> LinkState {
     match status {
         LinkStatus::Connecting => LinkState::Connecting,
