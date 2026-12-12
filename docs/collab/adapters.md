@@ -699,5 +699,34 @@ is no pump and the in-process room is unchanged.
 
 The two-client test uses a MockHub channel: a real `RoomServer` over a real `Host` routes the same
 bytes between Bo's and Ada's clients, so the row, the page turn and the failed publish are checked
-without a socket or a sleep. **Next:** the document half (the client's `Apply` and locks into the
-app's replica) and the same pump in the web app.
+without a socket or a sleep. **Next:** the same pump in the web app, then the shared `craft-crdt`
+behind the adapter's `Texts` address.
+
+## The document half over the same socket (2026-12-12)
+
+`apps/deckcraft/src/collab/live.rs` now carries the document, not only the presence.
+
+- **The replica.** `ClientFeed` holds a `CollabSession` built from the `Welcome` snapshot and
+  applies every `Apply` with `apply_remote`; its document is what the application adopts, so the
+  engine and the room share one document and one version. A welcome snapshot after a reconnect
+  replaces both the replica and the application's document.
+- **The edit path.** A captured engine command goes through the same `capture::ops_for` +
+  `reproduces` proof the in-process room uses. A command-class set is submitted at once; a
+  structural one is held until the room answers `Locked { holder: None }` for every scope it
+  touches, then sent with the base it was authored at. A held scope, a `Rejected` or a failed
+  proof is a refusal: the replica's document goes back over the edit and the status line says why.
+- **One set at a time.** The feed is idle only when nothing of this side is waiting, so the rest of
+  a frame's edits stay in the application's queue and are proved against the document the answered
+  set produces. A set's id carries its base as well as the counter, so a client that restarts in
+  the same room never reuses an id the room already holds under a different write.
+- **The room on the socket.** With a live room the in-process room is closed: the socket owns the
+  document and the captured edits. A fatal transport answer (`Closed`, a non-retryable `Error`)
+  drops the live room and turns capture off; a launch without a session is the single-user editor
+  unchanged.
+- **Tests.** Four cases over the MockHub channel (notes reach the peer's replica, a structural set
+  lands after the grant, a held scope refuses it and asks for adoption, a restarted client's first
+  set is accepted), plus a capture case (one set submitted, the rest queued) and the refusal path
+  through `Live::tick` over a recording feed.
+
+**Next:** the same pump in the web app (`deckcraft:session` already reaches `apply_collab_session`)
+and the shared `craft-crdt` behind the adapter's `Texts` address.

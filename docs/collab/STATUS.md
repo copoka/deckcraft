@@ -930,3 +930,34 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **Budget.** ~1 050 changed lines (code and tests), under the 1 500 line slice. **Next:** send
   the document half over the same socket (the client's `Apply`/locks into the replica) and run the
   pump in the web app; then the shared `craft-crdt` behind `Texts`.
+
+## 2026-12-12 — the app's document travels the live socket
+
+- **Branch.** `collab/app-document-wiring` from `collab/app-transport-wiring db9d08cb`; code heads
+  `b34ea497` (the document half) and `f4241767` (restart-safe set ids), docs head after this
+  section. `gate/app-document-wiring` (`5d806627`) adds only `default = ["collab"]`; `.github` and
+  the adapter are untouched.
+- **Replica.** `ClientFeed` builds a `CollabSession` from the `Welcome` snapshot, applies every
+  `Apply` and hands its document to the engine, so the socket and the app hold one document and one
+  version. A reconnect's snapshot replaces both.
+- **Edits.** Captured commands run the same `ops_for`/`reproduces` proof as the in-process room.
+  Command-class sets go at once; structural ones wait for `Locked { holder: None }` on every scope
+  and then carry the base they were authored at. A held scope, a `Rejected` or a failed proof
+  adopts the replica's document back and says why in the status bar.
+- **Order and identity.** One set is in flight; the rest of a frame's edits wait in the app's
+  queue. The set id carries its base (`actor:base:seq`), so a restarted client in the same room
+  cannot hand the room an id it already holds under a different write.
+- **Wiring.** A live room closes the in-process room; a fatal status drops it and turns capture
+  off. A launch without a session is the single-user editor unchanged.
+- **Tests.** Four over the MockHub channel (notes, structural grant, held scope, restart), a capture case and a `Live::tick` refusal.
+- **Gate — 8/8.** `5d806627`, local `cargo xtask ci` with `CARGO_PROFILE_*_DEBUG=0`: fmt, pdf-deps,
+  clippy, test (**2550 passed, 0 failed, 2 ignored**), doctest, assets, layers, wasm. Log
+  `.craft/artifacts/20261212/deckcraft-gate-app-document-wiring.log`.
+- **#2790, measured again.** `75d1e9a6` (parent `720c81d9`, `AGENTS.md` only, block = canon
+  `bb36ef2`) is refused by the fork even through the `id_craft_fork` deploy key: `refusing to allow
+  an OAuth App to create or update workflow … without workflow scope`. `craft-rules.sh check` reads
+  `origin/main`, so it stays `stale` until #2790 lands; the candidate block hashes to `e2fbfb38…`
+  and equals canon `667d5fb`. The one step left is *Sync fork* on `copoka/deckcraft`; the
+  measurement is in `.craft/artifacts/20261212/deckcraft-2790-on-720c81d9.md`.
+- **Budget.** ~1 130 changed lines (code and tests), under the 1 500 line slice. **Next:** the same
+  pump in the web app, then the shared `craft-crdt` behind the adapter's `Texts`.
