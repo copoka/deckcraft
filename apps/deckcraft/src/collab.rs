@@ -27,6 +27,7 @@ use egui::Color32;
 use serde_json::{Value, json};
 
 mod capture;
+pub mod live;
 
 /// The colour a peer's frame, caret and label use, chosen from the actor id alone so a replica or
 /// a restart shows the same colour.
@@ -156,7 +157,7 @@ impl Room {
         let Some(member) = self.roster.get(actor) else { return };
         self.now = self.now.saturating_add(1);
         let peer = Peer::new(actor, adapter_role(member.role));
-        let frame = PresenceFrame { entries: vec![PresenceEntry { actor: actor.into(), kind, value, at: self.now }] };
+        let frame = PresenceFrame { entries: vec![PresenceEntry { actor: actor.into(), kind, value, at: self.now }], removed: Vec::new() };
         let _ = self.host.receive(&peer, HostFrame::Presence { frame }, self.now);
     }
 
@@ -297,7 +298,8 @@ impl Room {
         }
         self.sent.insert(kind, value.clone());
         self.now = self.now.saturating_add(1);
-        let frame = PresenceFrame { entries: vec![PresenceEntry { actor: self.local.actor.clone(), kind, value, at: self.now }] };
+        let frame =
+            PresenceFrame { entries: vec![PresenceEntry { actor: self.local.actor.clone(), kind, value, at: self.now }], removed: Vec::new() };
         let _ = self.host.receive(&self.local.clone(), HostFrame::Presence { frame }, self.now);
     }
 

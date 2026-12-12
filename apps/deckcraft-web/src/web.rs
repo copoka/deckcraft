@@ -88,6 +88,7 @@ pub fn start() {
                     };
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(cc.egui_ctx.clone());
+                        bridge.listen_for_session(cc.egui_ctx.clone());
                     }
                     let mut app = SlideApp::new(&cc.egui_ctx, platform).map_err(|error| std::io::Error::other(error.to_string()))?;
                     app.services.presenter = crate::presenter::opener(&cc.egui_ctx);
@@ -173,6 +174,9 @@ impl eframe::App for WebShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(bridge) = &self.bridge {
             bridge.open_files(&mut self.app);
+            if let Some(session) = bridge.take_session() {
+                self.app.apply_collab_session(session);
+            }
         }
         self.app.logic(ctx);
         if let Some(bridge) = &self.bridge {

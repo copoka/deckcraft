@@ -187,6 +187,7 @@ impl SlideApp {
             collab_ready: false,
             local_edits: Vec::new(),
             capture_local_edits: false,
+            collab_session: None,
             squiggles,
             thesaurus_query: String::new(),
             show: None,
@@ -268,6 +269,28 @@ impl SlideApp {
     /// Displays a transient message in the status bar.
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), self.clock.now() * 1000.0));
+    }
+
+    /// Accept the collaboration session the host bridge sent (`INTEGRATION.md` §6). The
+    /// participants pane joins it as connecting and names the role the page granted; the status
+    /// bar keeps saying where the connection stands. A page without a session never calls this,
+    /// so the single-user app is unchanged.
+    pub fn apply_collab_session(&mut self, session: crate::collab::HostSession) {
+        self.presence = session.connecting_view();
+        self.collab_ready = true;
+        self.standing_status = Some(format!("Collaboration: {} as {}", crate::presence::LinkState::Connecting.label(), session.role.label()));
+        self.collab_session = Some(session);
+    }
+
+    /// Put the live transport's connection state in the pane's status line and the status bar.
+    /// The role stays the one the host bridge granted; only the state moves.
+    pub fn set_collab_link(&mut self, status: crate::presence::LinkState) {
+        if self.presence.enabled {
+            self.presence.status = status;
+        }
+        if let Some(session) = &self.collab_session {
+            self.standing_status = Some(format!("Collaboration: {} as {}", status.label(), session.role.label()));
+        }
     }
 
     /// Take the document-changing engine commands run since the last call, oldest first. The

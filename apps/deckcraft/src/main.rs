@@ -68,13 +68,17 @@ struct App {
     /// feature only; `None` in a single-user build).
     #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
     room: Option<collab::Room>,
+    /// The live room the host bridge's session opened. `None` is a plain launch: the app is the
+    /// single-user editor, or uses the in-process room `room` above.
+    #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
+    live: Option<collab::live::Live>,
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.app.logic(ctx);
         #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
-        self.tick_collab();
+        self.tick_collab(ctx);
     }
     /// Forward native raw input to the wrapped application once per frame, then hand the framework
     /// runtime this frame's root values.
@@ -99,11 +103,12 @@ impl eframe::App for App {
 
 #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
 impl App {
-    /// Keep the in-process room in step with the window: open it when the participants pane opens,
-    /// publish this peer's slide, selection and caret, hand the projection to the panel and the
-    /// canvas, and jump to a peer a row asked for. Everything here is adapter-side; `ui-egui` only
-    /// reads the projection.
-    fn tick_collab(&mut self) {
+    /// Keep the room in step with the window. With a host-bridge session (`?host=parent` on the
+    /// web, `DECKCRAFT_COLLAB_SESSION` on the desktop) the app drives the live transport on its
+    /// own tick: announce a state change once, read the room on the pump's cadence, and put the
+    /// transport's state in the pane's status line. Without a session the in-process room still
+    /// serves the single-user participants pane, exactly as before.
+    fn tick_collab(&mut self, ctx: &egui::Context) {
         use deckcraft_ui_egui::presence::PANE;
         // The host has a room to offer, so the pane command is allowed to open it.
         self.app.collab_ready = true;
@@ -115,6 +120,61 @@ impl App {
             self.app.capture_local_edits = false;
             self.app.local_edits.clear();
             self.app.presence = Default::default();
+        }
+        if let Some(session) = self.app.collab_session.clone() {
+            // The live transport is the room now: a replaced document closes it, and a new one
+            // reopens it on the next pass.
+            if uid.is_none() || self.live.as_ref().is_some_and(|live| Some(live.uid()) != uid) {
+                self.live = None;
+            }
+            if self.live.is_none()
+                && let Some(uid) = uid
+            {
+                match collab::live::Live::open(&session, uid) {
+                    Ok(live) => self.live = Some(live),
+                    Err(error) => {
+                        log::warn!("collab: could not open the live room: {error}");
+                        self.app.set_status(format!("Collaboration: {error}"));
+                    }
+                }
+            }
+            // The in-process room still captures the local document edits while the pane is up;
+            // its link state is the real transport's, so the pane never reports a guess.
+            if uid.is_some() && self.app.ui.pane.as_deref() == Some(PANE) && self.room.is_none() {
+                match collab::Room::open(&mut self.app, "me", "Me") {
+                    Ok(room) => self.room = Some(room),
+                    Err(error) => {
+                        log::warn!("collab: could not open the edit room: {error}");
+                        self.app.ui.pane = None;
+                    }
+                }
+            }
+            if let Some(room) = self.room.as_mut() {
+                room.observe(&mut self.app);
+            }
+            if let Some(live) = self.live.as_mut()
+                && let Some(state) = collab::live::state_of(&self.app)
+            {
+                let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
+                let step = live.tick(elapsed, state);
+                if let Some(status) = step.status.as_ref() {
+                    let link = collab::live::link_state(status);
+                    self.app.set_collab_link(link);
+                    if let Some(room) = self.room.as_mut() {
+                        room.set_link_status(status);
+                    }
+                    // The pump polls rather than waits for a push: keep the cadence alive while a
+                    // shared document is open. A single-user app still sleeps between frames.
+                    ctx.request_repaint_after(collab::live::ROOM_INTERVAL);
+                    match step.room {
+                        Some(Ok(room)) => self.app.presence = collab::live::view(&session, &room, link),
+                        Some(Err(reason)) => self.app.set_status(format!("Collaboration: {reason}")),
+                        None => {}
+                    }
+                }
+            }
+            self.drain_presence_focus();
+            return;
         }
         if uid.is_some() && self.app.ui.pane.as_deref() == Some(PANE) && self.room.is_none() {
             match collab::Room::open(&mut self.app, "me", "Me") {
@@ -129,7 +189,11 @@ impl App {
             room.observe(&mut self.app);
             self.app.presence = room.view().clone();
         }
-        // A row activated with Enter, Space or a click asks to show that participant's slide.
+        self.drain_presence_focus();
+    }
+
+    /// A row activated with Enter, Space or a click asks to show that participant's slide.
+    fn drain_presence_focus(&mut self) {
         if let Some(request) = self.app.presence_focus.take()
             && let Some(slide) = request.slide
             && let Err(error) = self.app.session.execute("slide.selectSlides", &serde_json::json!({ "indices": [slide.saturating_sub(1)] }))
@@ -568,12 +632,18 @@ fn main() -> eframe::Result {
             if show {
                 app.start_show(0, false);
             }
+            #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
+            if let Some(session) = collab::live::env_session() {
+                app.apply_collab_session(session);
+            }
             Ok(Box::new(App {
                 app,
                 panels,
                 _control: listening,
                 #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
                 room: None,
+                #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
+                live: None,
             }))
         }),
     );
@@ -627,6 +697,8 @@ mod tests {
             _control: None,
             #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
             room: None,
+            #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
+            live: None,
         };
         assert_eq!(runs.get(), 0);
         app.app.leave();

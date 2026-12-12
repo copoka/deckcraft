@@ -25,6 +25,7 @@ pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
 pub mod agents;
 pub mod backstage;
 pub mod canvas;
+pub mod collab;
 pub mod confined_files;
 pub mod control;
 pub mod dialogs;
@@ -74,6 +75,7 @@ use app::web_image_files;
 pub use app::{AppError, key_name};
 use canvas::preview;
 pub use canvas::squiggles;
+pub use collab::HostSession;
 #[cfg(not(target_arch = "wasm32"))]
 use dialogs::updates_ui;
 pub use local_edit::LocalEdit;
@@ -237,6 +239,10 @@ pub struct SlideApp {
     /// The host asked for engine edits to be captured into change sets. It is turned on while a
     /// room is open and off again when the room closes.
     pub capture_local_edits: bool,
+    /// The collaboration session the host bridge handed the app (the cabinet's `sessionId`,
+    /// `wsUrl`, ticket and role). `None` is the single-user app: nothing connects and the
+    /// participants pane stays as it was.
+    pub collab_session: Option<collab::HostSession>,
     /// Spelling marks checked through the installed host's job service.
     pub squiggles: squiggles::Squiggles,
     /// The word looked up in the Thesaurus pane.
