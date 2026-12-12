@@ -309,3 +309,26 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
   gates, is the verdict. Log: `.craft/artifacts/20261212/deckcraft-gate-3cc6c2bb.log`.
 - **PR.** #2791 head updated; the 15 threads are answered and resolved with the commit and test
   names. Next: relay/`wss` (shared envelope, `app:"deckcraft"`) and shared `craft-libs#3235`.
+
+## 2026-12-12 — #2790: head on 720c81d9 ready; the fork still refuses it
+
+- **Ready head.** `75d1e9a6` on `origin/main 720c81d9` (branch
+  `agents/sync-bb36ef2-on-720c81d9` in the clone; patch in
+  `../.craft/artifacts/20261212/deckcraft-2790-on-720c81d9.patch`): one file
+  `AGENTS.md`, `+7/−7` inside the `craft-agents` block, blob `495ba8f6`, block
+  byte-identical to `bb36ef2:standards/app-agents.md` (`sha256=e2fbfb38`),
+  `merge-tree` rc 0, tree `c3c0c8f4`. The diff is a single `.md`, so no build is
+  needed; the canon comparison is the check.
+- **Refused on the new base.** Push (new ref) rejected for
+  `.github/workflows/actions.lock` without `workflow` scope; `merge-upstream`
+  422; `update-branch` 422; cross-fork PR `head=storytold:main` 422
+  (`fork_collab`); the fork answers 404 for `720c81d9` objects. The fork default
+  branch (`48e22031`) makes the check fire; the branch's own diff carries no
+  workflow file.
+- **Resume (one step).** After **Sync fork** (fork main → `720c81d9`) push this
+  branch and open a new PR with base `main`; close #2790 as superseded. Exact
+  commands and the rebuild rule: the artifact above.
+- **Rebase note.** The original sync commit's `AGENTS.md` is exactly the wanted
+  file (its `## This repository` already equals upstream main), so the rebase
+  conflict resolves by taking that side for the file; canon stays `bb36ef2`.
+- #2791 untouched: `872afe17`, `MERGEABLE`, 0 unresolved.
