@@ -900,3 +900,33 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **Next.** Merge #8139 then #8201; re-pin the adapter to merged `craft-live`; route the relay's
   envelope through the cabinet transport and back the adapter's text with `craft-crdt`.
 
+
+## 2026-12-12 — the app drives its live room over the socket
+
+- **Branch.** `collab/app-transport-wiring` from the truth `collab/integration b3eb17bb`; code
+  head **`15caf626`**, docs head after this section. `gate/app-transport-wiring` (`288bd6aa`) adds
+  only `default = ["collab"]`; `.github`, the adapter transport/envelope and the pin are untouched.
+- **Session.** `crates/ui-egui/src/collab.rs` is the typed `deckcraft:session` of
+  `INTEGRATION.md` §6: `sessionId`, `wsUrl`, ticket, role, optional author/name. It refuses a
+  ticket that appears in the url, a non-WebSocket url and an unknown role, and builds the pane's
+  `Connecting` view with the granted role; adapter-free, so the desktop and web bridge share it.
+- **Pump.** `apps/deckcraft/src/collab/live.rs` gives the app a `RoomFeed`/`RoomPump` over the
+  adapter's existing `Client` and `WsLink`: the first tick announces the slide, selection and
+  caret, a state change is one presence frame, an unchanged state publishes nothing, and the room
+  is read on a 250 ms cadence. A failed publish stops the read and comes back as an `Error`
+  `Status`, so the pane says `Sync error` instead of `Synced`.
+- **Wiring.** `App::tick_collab` opens the live room from the session, ticks it with the frame's
+  elapsed time and keeps repainting on the cadence; the transport's real `Status` reaches
+  `Room::set_link_status` and the pane's existing status line. The web bridge hears
+  `deckcraft:session` from the same-origin parent; the desktop takes
+  `DECKCRAFT_COLLAB_SESSION`. A launch without a session has no pump and keeps the in-process room,
+  so single-user frames are unchanged.
+- **Tests.** Three app tests over an in-process MockHub channel (a real `RoomServer` routing the
+  same bytes): Bo and Ada fill each other's room, a page turn reaches the peer and a selection
+  moves no version; a refused publish is the link state. Six `HostSession` parse tests.
+- **Gate — 8/8.** `288bd6aa`, local `cargo xtask ci` with `CARGO_PROFILE_*_DEBUG=0`: fmt,
+  pdf-deps, clippy, test (**2544 passed, 0 failed**), doctest, assets, layers, wasm. Log:
+  `.craft/artifacts/20261212/deckcraft-gate-app-wiring.log`.
+- **Budget.** ~1 050 changed lines (code and tests), under the 1 500 line slice. **Next:** send
+  the document half over the same socket (the client's `Apply`/locks into the replica) and run the
+  pump in the web app; then the shared `craft-crdt` behind `Texts`.

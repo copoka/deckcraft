@@ -678,3 +678,26 @@ compatibility layer below it.
 
 The `craft-crdt` backend behind the `Texts` address remains the next shared step; the contract
 adoption does not change the document half, the journal or any inverse.
+
+## The app's live room over the socket (2026-12-12)
+
+The surface-7 follow-up: the host bridge's session becomes a live room the app drives itself.
+`crates/ui-egui/src/collab.rs` (adapter-free) is the typed `deckcraft:session` of
+`INTEGRATION.md` §6: the cabinet's `sessionId`, `wsUrl`, ticket and role, with an optional author
+and name. It refuses a ticket that also appears in the url, a url that is not `ws://`/`wss://`,
+and an unknown role, and its `connecting_view` puts the granted role and `Connecting` into the
+participants pane's existing status line.
+
+`apps/deckcraft/src/collab/live.rs` is the driver over the adapter's existing transport: a
+`RoomFeed` (local, status, drive, publish, read_room) implemented by `ClientFeed` over `Client` +
+`WsLink`, and a time-free `RoomPump`. The first tick announces the local slide, selection and
+caret; an unchanged state publishes nothing; the room is read on a 250 ms cadence. A publish
+failure stops the read and comes back in `Step::room` as an error, and the app maps the transport's
+`Status` through `Room::set_link_status` into the pane. The web bridge hears `deckcraft:session`
+from the same-origin parent; the desktop takes `DECKCRAFT_COLLAB_SESSION`. Without a session there
+is no pump and the in-process room is unchanged.
+
+The two-client test uses a MockHub channel: a real `RoomServer` over a real `Host` routes the same
+bytes between Bo's and Ada's clients, so the row, the page turn and the failed publish are checked
+without a socket or a sleep. **Next:** the document half (the client's `Apply` and locks into the
+app's replica) and the same pump in the web app.
