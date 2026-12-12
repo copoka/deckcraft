@@ -1125,3 +1125,30 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
   `../.craft/artifacts/20261212/deckcraft-gate-adapter-crdt-texts.log`.
 - **Budget.** 614 lines across 9 files, under the 1 500 limit. **Next.** The shared relay side
   (`craft-live-relay`) on the same pin, then a re-pin on merged #8139/#8201/#345.
+
+## 2026-12-12 — the truth takes the shared `craft-crdt`; the canon behind #2790
+
+- **Truth.** `collab/integration` fast-forwarded `7c45ff68` → **`e51a51ad`**: the roles slice and
+  the shared `craft-crdt` Texts slice (`23a996c0`) with their docs. No merge commit, no `.github`
+  change; `Cargo.toml`/`Cargo.lock` carry the `copoka/craft-libs 269f4327` pin.
+- **Gate — 8/8** on `e51a51ad`, `cargo xtask ci` on `agents` (umask 022, host `craft-fonts`/
+  `craft-i18n`, `CARGO_PROFILE_*_DEBUG=0`, `CARGO_BUILD_JOBS=4`): fmt, pdf-deps, clippy, test
+  (**2560 passed, 0 failed, 2 skipped**), doctest, assets, layers, wasm. Log
+  `../.craft/artifacts/20261212/deckcraft-gate-truth-crdt-texts-e51a51ad.log`.
+- **PR #2791** untouched: `ff1e9ac5` on `720c81d9`, MERGEABLE/UNSTABLE, 0 unresolved.
+- **The canon moved.** craft-contrib `main` = `1c5e5530`; `standards/app-agents.md` was last
+  changed by `4c019fabad68` (revert of RFC-0105). The text at `bb36ef2`, carried by all four
+  sync PRs, differs only in rule 4 — the stable-release sentence — so a block pinned there
+  re-adds a reverted rule, and `craft-rules.sh` reports `agents=stale`.
+- **#2790 ready head** `e6de4cac` on `720c81d9`: `AGENTS.md` only, `.github` untouched, block
+  body byte-identical to the canon head with a recomputed digest, tree = merge-tree output.
+  Push is still refused (workflow `.github/workflows/actions.lock`; token and deploy key both),
+  so #2790 stays CONFLICTING behind one **Sync fork** on `copoka/deckcraft`. Patch
+  `../.craft/artifacts/20261212/deckcraft-2790-ready-canon4c019fa-on-720c81d9.patch`, measurement
+  `…-canon-moved-20261212c.md`.
+- **Tooling gap.** `scripts/craft-rules.sh` fetches `origin main` into `FETCH_HEAD` and compares
+  against a `HEAD` that fetch never moves, so every project kept reading the canon as
+  `bb36ef2`. Reported to the chair; `scripts/` is not this project's to edit.
+- **Budget.** This pass adds no product code; the truth diff is the already-gated slice
+  (14 files, +1025/−265). **Next.** The shared relay side (`craft-live-relay`) on the same pin,
+  then a re-pin on merged #8139/#8201.
