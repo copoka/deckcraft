@@ -1066,3 +1066,34 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **#2791** untouched: `ff1e9ac5`, `MERGEABLE`/`UNSTABLE`, base `720c81d9`, 60 threads,
   0 unresolved; `origin/main` unchanged. **Next.** Re-pin on merged `craft-live`/`craft-crdt`
   once #8139/#8201/#345 land; the adapter keeps its own `Texts` until then.
+
+## 2026-12-12 — roles: a live role change, revocation and the owner's close
+
+- **Branch** `collab/adapter-roles` off the truth `collab/integration 7c45ff68`; code head
+  `cb1929d8`. `craft-live` stays pinned at `bd573ed6`: the slice uses its existing envelope and
+  vocabulary, adds no message type and touches no `.github` path.
+- **The room's roster.** `Host` keeps `actor -> Role`; a join records it and `Host::grant`
+  changes it, so the next frame of a live editor demoted to a viewer is gated with the new role,
+  and a demotion releases the scope locks a viewer may not hold. The roster wins over a
+  still-valid old ticket on reconnect (`RoomServer::accept` resolves the role from it).
+- **Revocation.** `RoomServer::revoke(actor, reason)` closes every socket of the actor with a
+  non-retryable `Close`, drops its role, locks and presence through `Host::revoke`, fans the
+  presence removal out to the remaining peers, and remembers `(actor, sid)`: the same ticket is
+  refused at `accept` with a `revoked` auth error, while a ticket the cabinet issues afterwards
+  (a new `sid`) is admitted again.
+- **Owner-only close.** `RoomServer::close(by, reason)` checks `Role::may_close` on the roster:
+  an editor is answered `Forbidden` on its own socket and nothing moves; the owner closes every
+  socket non-retryably and the room refuses further joins.
+- **Tests.** Demotion refused on the next frame (and after a reconnect) with the released lock
+  free; revocation closed, the presence removal reaching the others, the old ticket refused and a
+  new one admitted; a stranger's close forbidden and the owner's closing the room; one
+  conformance case for the host roster/grant/revoke. The three wire cases run on the adapter's
+  in-process hub (`tests/transport.rs`'s `Net`: a real `RoomServer` over byte queues, the same
+  MockHub harness the app tests use).
+- **Gate — 8/8.** `cb1929d8`, `cargo xtask ci` on `agents` (umask 022, host `craft-fonts`/
+  `craft-i18n`, `CARGO_PROFILE_*_DEBUG=0`, `CARGO_BUILD_JOBS=4`): fmt, pdf-deps, clippy, test
+  (**2557 passed, 0 failed, 2 skipped**), doctest, assets, layers, wasm. Log
+  `../.craft/artifacts/20261212/deckcraft-gate-adapter-roles.log`.
+- **Budget.** 352 lines across 7 files; the single `Cargo.lock` line restores the ui-egui →
+  adapter entry the lock was missing. PR #2791 untouched. **Next.** The shared `craft-crdt`
+  behind `Texts` on the merged `craft-live`/`craft-crdt`.
