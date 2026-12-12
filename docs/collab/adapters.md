@@ -730,3 +730,29 @@ behind the adapter's `Texts` address.
 
 **Next:** the same pump in the web app (`deckcraft:session` already reaches `apply_collab_session`)
 and the shared `craft-crdt` behind the adapter's `Texts` address.
+
+## The pump shared by both shells (2026-12-12)
+
+The live-room driver left `apps/deckcraft` for `crates/ui-egui/src/collab/live.rs`, behind the UI
+crate's `collab` feature; the desktop app and the browser run the same pump and neither shell owns
+a copy.
+
+- **One driver.** `SessionPump` owns the room's lifetime: it opens `Live` from the app's session on
+  the open document, closes it on a document change or a fatal transport answer, keeps the read and
+  publish cadence (250 ms, with a repaint request), puts the transport's `Status` in the pane's line
+  and adopts a replica document or a refusal into the engine. `None` from `tick` means no session:
+  the desktop's in-process room keeps its cycle and the web page is the single-user editor.
+- **No platform code.** The pump names no socket: `Live::open` dials through the adapter's
+  `WsLink`, which is `std::net` on native and the browser `WebSocket` on wasm32 under one name.
+  `env_session` (the desktop's `DECKCRAFT_COLLAB_SESSION`) stayed in the desktop app.
+- **The shells.** `App::tick_collab` calls the pump and keeps the in-process room for a launch
+  without a session. `WebShell::logic` applies `take_session` as before and ticks the pump every
+  logic pass. `deckcraft-web` enables `collab` by default because its only purpose is the embedding
+  page; the pump is inert without `deckcraft:session`.
+- **Tests.** Three pump cases in the UI crate over the in-process MockHub channel: a step carries
+  the room's document (notes of a peer's accepted set) and presence (row, page, `Synced`) into the
+  app; a refused publish is the pane's `Error`; a launch without a session touches nothing.
+- **Layer.** `INTRA_LAYER_ORDER` now puts `collab-adapter` before `ui-egui` inside L6, and
+  `cargo xtask wasm` checks the adapter (its browser link) alongside the UI crate.
+
+**Next:** the shared `craft-crdt` behind the adapter's `Texts` address.

@@ -961,3 +961,35 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
   measurement is in `.craft/artifacts/20261212/deckcraft-2790-on-720c81d9.md`.
 - **Budget.** ~1 130 changed lines (code and tests), under the 1 500 line slice. **Next:** the same
   pump in the web app, then the shared `craft-crdt` behind the adapter's `Texts`.
+
+## 2026-12-12 — the live room runs in the browser: one pump for both shells
+
+- **Branch.** `collab/app-web-pump` from `collab/app-document-wiring a8d53fb6`; code head
+  `aa673d10`, `gate/app-web-pump` (`8bd459f9`, only `default = ["collab"]` on the desktop app),
+  docs head after this section. The truth `collab/integration` is `13221a3d`, which is an ancestor
+  of this base (the task named `b3eb17bb`); no branch was rewritten, `.github` and the
+  `craft-live` pin `bd573ed6` are untouched. Pushed to the fork as `collab/app-web-pump`.
+- **One pump.** `crates/ui-egui/src/collab/live.rs` (git-renamed from `apps/deckcraft`, with
+  `capture.rs` beside it and `adopt_document` in the UI crate) holds `SessionPump`: it opens the
+  live room from the app's `HostSession` on the open document, closes it on a document change or
+  a fatal transport answer, keeps the 250 ms read and a repaint request, drains `local_edits`
+  through the same proof, sets the pane's `LinkState`, turns a refused publish into `Error` and
+  adopts the replica's document or refusal into the engine.
+- **Both shells.** `App::tick_collab` calls the pump and keeps the in-process room for a launch
+  without a session; `WebShell::logic` applies `take_session` and ticks the same pump every pass.
+  `deckcraft-web` enables `collab` by default — its purpose is the embedding page, and without a
+  session the pump is inert. `env_session` stays in the desktop app, so the shared layer names no
+  socket: `Live::open` uses the adapter's `WsLink` (native socket or browser `WebSocket`).
+- **Layer and wasm.** `INTRA_LAYER_ORDER` puts `collab-adapter` before `ui-egui` inside L6;
+  `cargo xtask wasm` now checks the adapter's browser link too (15 crates).
+- **Tests.** Three pump cases over the MockHub channel: a step carries the room's document (a
+  peer's notes) and presence (row, page, `Synced`) into the app; a refused publish is the pane's
+  `Error`; a launch without a session touches nothing (no capture, no document move). The 22
+  desktop collab cases still pass.
+- **Gate — 8/8.** `8bd459f9`, `cargo xtask ci` on `agents` (`CRAFT_FONTS_DIR` at the host's
+  `deckcraft/craft-fonts`, `CRAFT_I18N_DIR`, `CARGO_PROFILE_*_DEBUG=0`, `CARGO_BUILD_JOBS=4`):
+  fmt, pdf-deps, clippy, test (**2553 passed, 0 failed, 2 skipped**), doctest, assets, layers,
+  wasm. Log `../.craft/artifacts/20261212/deckcraft-gate-app-web-pump.log`.
+- **Budget.** The slice is a move (`live.rs`, `capture.rs` renamed) plus ~300 changed lines, under
+  the 1 500 line limit. #2791 is still `MERGEABLE` (`ff1e9ac5`, 0 unresolved). **Next:** the shared
+  `craft-crdt` behind the adapter's `Texts` address, then a re-pin on merged `craft-live`/`craft-crdt`.
