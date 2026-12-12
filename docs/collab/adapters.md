@@ -781,3 +781,36 @@ the existing envelope: no new message type and no contract edit.
   released lock is free; a revoked editor is closed, its presence removal reaches the others, the
   old ticket is refused and a new one is admitted; a stranger's close is forbidden and the owner's
   closes the room; the `Host` roster/grant/revoke contract is a conformance case.
+
+## The shared `craft-crdt` behind `Texts` (2026-12-12)
+
+The adapter's replicated sequence is now the shared `craft-crdt` backend instead of a second,
+local character list. The wire is unchanged: an offset is still a whole-body character count.
+
+- **Pin.** `craft-live` stays on the content of `bd573ed6` (storytold/craft-libs#8139) and gains
+  `craft-crdt` beside it from the same fork branch (`269f4327`, #8201/#345); both crates come from
+  one rev, so their `craft_live` types are the same crate. No `.github` path is touched.
+- **Address.** `texts.rs` names one `TextId` per addressable text — a shape body
+  (`shape:<slide>.<shape>`), a table cell (`cell:<slide>.<shape>.<row>.<col>`) and a slide's
+  speaker notes (`notes:<slide>`) — and `TextStore` keeps a `craft_crdt::CrdtText` per id.
+- **Store.** Every insert/delete is a `craft_live::TextOp` with a causal `ElementId`; the shared
+  engine merges them in any order, tombstones deletes and answers the materialised text. The
+  store keeps an `(accepted version, op)` log beside it for the one question the contract does not
+  ask — which ids were visible at the author's base — and `TextDraft` resolves an authored offset
+  against exactly those ids.
+- **Ordering.** New character counters only decrease, so a fresh id is the first child of the
+  anchor immediately before the caret; a pasted run is chained and keeps its order. The render
+  rule (children sorted by `ElementId`) is the shared reference engine's rule, so the store's
+  projection and `CrdtText::text()` cannot disagree.
+- **Notes.** A slide's notes are a `TextId` like a body. `slide.notes`, a slide restore and a
+  slide/shape removal re-seed or tombstone that text at the accepting version, so notes converge
+  through the same engine, and `Session::verify_texts` checks every body, cell and notes page
+  against the model.
+- **Tests.** The conformance suite asserts the parity (`verify_texts`) after concurrent inserts
+  at one caret, a delete past an insert, a batch past a concurrent insert, a whole-body replace,
+  per-actor undo/redo, a notes change and a cell undo; the adapter crate's unit tests cover the
+  store, the draft and the notes id. All 111 conformance cases and the transport/identity/relay
+  suites pass.
+
+**Next:** the relay link's shared side (`craft-live-relay`) on the same pin, then a re-pin on the
+merged contracts once #8139/#8201/#345 land.

@@ -1097,3 +1097,31 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **Budget.** 352 lines across 7 files; the single `Cargo.lock` line restores the ui-egui →
   adapter entry the lock was missing. PR #2791 untouched. **Next.** The shared `craft-crdt`
   behind `Texts` on the merged `craft-live`/`craft-crdt`.
+
+## 2026-12-12 — the shared `craft-crdt` behind `Texts`
+
+- **Branch** `collab/adapter-crdt-texts` off the truth plus the pushed roles slice (`933f9d6c`);
+  code head `23a996c0`. Docs sit above the gate. #2791/#2790 and every `.github` path are
+  untouched.
+- **Pin.** One rev, `copoka/craft-libs 269f4327` (storytold/craft-libs#8201, stacked on #8139):
+  `crates/live` is byte-identical to the contract pin `bd573ed6`, and `craft-crdt` sits beside
+  it. Both crates come from the same rev, so their `craft_live` types are one crate.
+- **Address.** One `TextId` per addressable text: a shape body `shape:<slide>.<shape>`, a table
+  cell `cell:<slide>.<shape>.<row>.<col>`, and a slide's notes `notes:<slide>`. `TextStore`
+  keeps one `craft_crdt::CrdtText` per id plus an `(accepted version, op)` log; `TextDraft`
+  resolves the author's offsets against the ids visible at the base, then the set's own edits.
+- **Ordering.** Character counters only decrease, so a fresh id is the first child of the anchor
+  immediately before the caret; a paste is chained in order. Children sort by `ElementId` — the
+  shared reference engine's rule — so the store's projection and `CrdtText::text` agree.
+- **Notes.** `slide.notes`, slide/shape restores and removals re-seed or tombstone the notes
+  `TextId` at the accepting version, so notes converge through the same engine. `Session::verify_texts`
+  compares every body, cell and notes page with the model.
+- **Tests.** New conformance cases: a notes change off a removed slide restores, a per-actor undo
+  over concurrent cell inserts, and `verify_texts` on the existing concurrent insert/delete/
+  replace/undo cases; unit tests cover the store, the draft and the notes id.
+- **Gate — 8/8.** `23a996c0`, `cargo xtask ci` on `agents` (umask 022, host `craft-fonts`/
+  `craft-i18n`, `CARGO_PROFILE_*_DEBUG=0`, `CARGO_BUILD_JOBS=4`): fmt, pdf-deps, clippy, test
+  (**2560 passed, 0 failed, 2 skipped**), doctest, assets, layers, wasm. Log
+  `../.craft/artifacts/20261212/deckcraft-gate-adapter-crdt-texts.log`.
+- **Budget.** 614 lines across 9 files, under the 1 500 limit. **Next.** The shared relay side
+  (`craft-live-relay`) on the same pin, then a re-pin on merged #8139/#8201/#345.
