@@ -1008,3 +1008,34 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **PR #2791** is untouched: `ff1e9ac5`, `MERGEABLE`, 0 unresolved.
 - **Next.** The shared `craft-crdt` behind the adapter's `Texts` address, then a re-pin on merged
   `craft-live`/`craft-crdt`.
+
+## 2026-12-12 — craft-libs#345 `craft-crdt` rebased onto `main` `052a9d92`
+
+- **Why.** #345 (`wdunn001:craft-crdt`, native head `cef9e963`, five commits) was
+  `OPEN/CONFLICTING`. The shared `craft-crdt` is the layer behind the adapter's `Texts`, so a
+  merge-ready series unblocks the next re-pin. The PR head lives in `wdunn001/craft-libs`; our
+  account has pull there, so the head cannot be moved from here.
+- **Rebase.** Fresh clone of `copoka/craft-libs` on `agents`, PR head fetched from upstream,
+  five commits rebased onto `storytold:main 052a9d92` → tip `eaae899f58`. Authors preserved.
+  Conflicts were mechanical: `Cargo.toml` keeps main's workspace lines and inserts
+  `craft-crdt = { path = "crates/crdt" }`; `Cargo.lock` takes main's lock byte-for-byte plus the
+  `craft-crdt` package entry (`cargo metadata --locked` rc 0). Diff 22 files, +3471/−0, no
+  `.github` path.
+- **Gate — 3/3 on `agents`.** `cargo fmt -p craft-crdt -- --check` rc 0,
+  `cargo clippy -p craft-crdt --all-targets -- -D warnings` rc 0,
+  `cargo test -p craft-crdt` rc 0 (**42 passed, 1 ignored**); `umask 022`, `CRAFT_I18N_DIR` and
+  `CRAFT_FONTS_DIR` set. Log `.craft/artifacts/20261212/craft-libs-345-gate-052a9d92.log`.
+- **Push — refused, measured.** Port 22 is blocked on the host; over `ssh.github.com:443` the
+  deploy key authenticates and the push is rejected:
+  `refusing to allow an OAuth App to create or update workflow '.github/workflows/actions.lock'
+  without 'workflow' scope`. The fork's `main` (`0a9d1f48`, 2026-11-08) predates that file
+  (blob `775f05ec…` is new on `052a9d92`), so any branch on current `main` creates it. The
+  successor PR from `copoka:craft-crdt` waits on the same step; before the branch exists the
+  API answers `422 head invalid`.
+- **Artifacts.** Bundle + mbox (prerequisite `052a9d92`), README with the exact text:
+  `.craft/orchestration/patches/craft-libs-345-crdt-rebase-20261212/`; measurement
+  `.craft/artifacts/20261212/craft-libs-345-push-workflow-scope.md`; comment #345
+  `7653682946`; gist `ab96f8b2`.
+- **Next.** After `Sync fork` on `copoka/craft-libs` (server-side, no scope): push the bundle's
+  branch and open `copoka:craft-crdt` → `storytold:main` referencing #345. Then re-pin DeckCraft
+  on merged `craft-live`/`craft-crdt`; until then the adapter keeps its own `Texts`.
