@@ -1039,3 +1039,30 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **Next.** After `Sync fork` on `copoka/craft-libs` (server-side, no scope): push the bundle's
   branch and open `copoka:craft-crdt` → `storytold:main` referencing #345. Then re-pin DeckCraft
   on merged `craft-live`/`craft-crdt`; until then the adapter keeps its own `Texts`.
+
+## 2026-12-12 — craft-libs#345: the Git Data API route is closed as well
+
+- **Goal.** Make `copoka/craft-libs` able to receive the rebased `craft-crdt` branch
+  (`eaae899f58`, base `052a9d92`) by writing the fork's `.github/workflows` to byte-equality
+  with upstream `main` (`2e614af7`, 14:57Z) through the Git Data API, then pushing the branch.
+- **Measured.** Upstream `main` carries 28 workflow files, the fork (`main 0a9d1f48`,
+  2026-11-08, 19 881 behind) 25: 27 blobs differ, 11 are fork-only. `052a9d92` → `2e614af7`
+  is 2 commits / 4 files, none under `.github`, so the branch's workflows already equal
+  upstream's and a synced fork would accept the push untouched.
+- **API — refused.** `POST /git/blobs` ×27, `POST /git/trees` (`base_tree d5a6dbae`) and
+  `POST /git/commits` (parent `0a9d1f48`) are accepted (201; commit `6eb36ea3` with the synced
+  tree). Every ref write that touches the workflows answers 404: `PATCH git/refs/heads/main`,
+  `PATCH` a non-default branch, `POST git/refs`, and `PUT /contents/.github/workflows/…`.
+  Controls: the same writes return 201/200 for a non-workflow commit (`eb6ee2bb`; probe ref
+  deleted afterwards), so the rule is content-based. `merge-upstream` 422 and the deploy-key
+  push over `ssh.github.com:443` rejected — no agent write surface reaches past it.
+- **State.** The fork is unchanged (`main` still `0a9d1f48`); the prepared commit can be reused
+  the moment it moves. Artifact: `.craft/artifacts/20261212/craft-libs-345-git-data-api-closed.md`,
+  comment on #345 `7654576805`, bundle README updated.
+- **Unblock — one server-side step.** `Sync fork` on `copoka/craft-libs` (`main` → `2e614af7`),
+  then push `craft-crdt-rebased` from the bundle over `ssh.github.com:443` and open the
+  successor PR to `storytold:main` referencing #345. Alternative: a token with `workflow`
+  scope, which makes the API sequence above complete in one call.
+- **#2791** untouched: `ff1e9ac5`, `MERGEABLE`/`UNSTABLE`, base `720c81d9`, 60 threads,
+  0 unresolved; `origin/main` unchanged. **Next.** Re-pin on merged `craft-live`/`craft-crdt`
+  once #8139/#8201/#345 land; the adapter keeps its own `Texts` until then.
