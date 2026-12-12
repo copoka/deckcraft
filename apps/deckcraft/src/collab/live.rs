@@ -281,7 +281,11 @@ impl ClientFeed {
     fn submit_set(&mut self, ops: Vec<Op>) -> Result<(), String> {
         let scopes: Vec<Scope> = ops.iter().filter(|op| op.class().is_structural()).map(Op::scope).collect();
         self.seq = self.seq.saturating_add(1);
-        let set = ChangeSet::new(format!("{}:{}", self.actor, self.seq), self.base(), self.actor.clone(), ops);
+        // The id carries the base as well as the counter: a client that restarts in the same room
+        // starts its counter again, but it starts at a head the earlier session never authored
+        // against, so the room never meets an old id used for a different write.
+        let base = self.base();
+        let set = ChangeSet::new(format!("{}:{base}:{}", self.actor, self.seq), base, self.actor.clone(), ops);
         match self.client.submit(set.clone()) {
             Ok(sent) => {
                 self.inflight.push_back((set, scopes));
@@ -1054,6 +1058,27 @@ mod tests {
         assert!(ada.idle(), "the refused set left no queue behind");
         // The rollback marker is set: the caller puts the replacement document back.
         assert!(ada.take_changed().is_some(), "the refusal asks for an adoption");
+    }
+
+    #[test]
+    fn a_restarted_client_does_not_reuse_a_set_id() {
+        let hub = MockHub::new();
+        let mut ada = feed(&hub, "ada-token", "ada@example.com", "Ada");
+        ada.drive(0).expect("ada connects");
+        let slide = ada.document().expect("the replica's document").slides[0].id.0;
+        ada.submit(vec![Op::Notes { slide: deckcraft_collab_adapter::SlideKey(slide), text: "Agenda".into() }]).expect("the edit is queued");
+        ada.drive(0).expect("ada drains her answer");
+        assert_eq!(ada.applied(), 1);
+        let bytes = ada.client.leave().expect("a leave frame");
+        ada.send(bytes).expect("the leave travels");
+
+        // The same person comes back to the same room: the counter starts again, the base does
+        // not, so the room sees a new id and not an old one under a different write.
+        let mut again = feed(&hub, "ada-token", "ada@example.com", "Ada");
+        again.drive(0).expect("the restart joins the room");
+        again.submit(vec![Op::Notes { slide: deckcraft_collab_adapter::SlideKey(slide), text: "Again".into() }]).expect("the edit is queued");
+        again.drive(0).expect("the restart drains its answer");
+        assert_eq!(again.applied(), 2, "the restarted client's first set is accepted");
     }
 
     /// A feed the capture path can submit to without a socket.
