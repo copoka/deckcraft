@@ -2694,6 +2694,7 @@ dependencies = [
  "craft-i18n",
  "craft-update",
  "deckcraft-anim",
+ "deckcraft-collab-adapter",
  "deckcraft-color",
  "deckcraft-engine",
  "deckcraft-fonts",

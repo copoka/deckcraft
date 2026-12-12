@@ -11,6 +11,8 @@
 //! fan-out outbound. Both halves encode to the same JSON bytes, so the host can pass them through a
 //! relay untouched (RFC-0020 constraint 4) and a peer can decode exactly what another encoded.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{Reject, Role, RoleGate, Scope};
@@ -31,10 +33,6 @@ pub struct Peer {
 impl Peer {
     pub fn new(actor: impl Into<String>, role: Role) -> Self {
         Peer { actor: actor.into(), role }
-    }
-
-    fn gate(&self) -> RoleGate {
-        RoleGate::new(self.role)
     }
 }
 
@@ -87,22 +85,58 @@ impl HostFrame {
     }
 }
 
-/// The authoritative room behind the host: one [`Session`] and the room's scope locks. The host
-/// owns it, dispatches decoded frames into it and reads frames back out.
+/// The authoritative room behind the host: one [`Session`], the room's scope locks and the role
+/// roster. The host owns it, dispatches decoded frames into it and reads frames back out.
 pub struct Host {
     session: Session,
     locks: LockTable,
+    /// The room's own record of who may do what. A role is recorded when an actor first joins and
+    /// is then the room's to change (`grant`), so a live participant's next frame is gated with
+    /// the new role instead of the one its socket authenticated with.
+    roles: BTreeMap<String, Role>,
 }
 
 impl Host {
     pub fn new(session: Session, locks: LockTable) -> Self {
-        Host { session, locks }
+        Host { session, locks, roles: BTreeMap::new() }
     }
 
     /// A room opened from a stored image. The journal is replayed here, so the peer sees the head
     /// and a rebuilt `Texts`/history, not a trusted document.
     pub fn from_snapshot(snapshot: Snapshot, locks: LockTable) -> Result<Self, Reject> {
-        Ok(Host { session: Session::restore(snapshot)?, locks })
+        Ok(Host { session: Session::restore(snapshot)?, locks, roles: BTreeMap::new() })
+    }
+
+    /// The role the room holds for `actor`, once it joined or was granted one.
+    pub fn role_of(&self, actor: &str) -> Option<Role> {
+        self.roles.get(actor).copied()
+    }
+
+    /// The role a frame from `peer` is gated with: the room's own record when it has one, else the
+    /// role the peer joined with.
+    fn gate_of(&self, peer: &Peer) -> RoleGate {
+        RoleGate::new(self.roles.get(&peer.actor).copied().unwrap_or(peer.role))
+    }
+
+    /// Grant or change a participant's role on the live room. It applies to that participant's
+    /// next frame, not only to its next connection; a demotion to a viewer releases the scope
+    /// locks a viewer may not hold, so the room is not blocked by a grant that no longer writes.
+    /// The previous role is returned when the room had one.
+    pub fn grant(&mut self, actor: impl Into<String>, role: Role) -> Option<Role> {
+        let actor = actor.into();
+        let previous = self.roles.insert(actor.clone(), role);
+        if previous.is_some_and(Role::may_write) && !role.may_write() {
+            self.locks.release_actor(&actor);
+        }
+        previous
+    }
+
+    /// End a participant's access: the room's role record, its locks and its presence go, and the
+    /// answer is the presence removal to fan out. A ticket that was not already closed is refused
+    /// by the transport, which remembers the revoked grant (`RoomServer::revoke`).
+    pub fn revoke(&mut self, actor: &str) -> HostFrame {
+        self.roles.remove(actor);
+        self.leave(&Peer::new(actor, Role::Viewer))
     }
 
     pub fn session(&self) -> &Session {
@@ -141,7 +175,12 @@ impl Host {
     /// room's current state to fan out.
     pub fn receive(&mut self, peer: &Peer, frame: HostFrame, now: u64) -> Vec<HostFrame> {
         match frame {
-            HostFrame::Join => vec![self.welcome()],
+            // A join records the role the host resolved, unless the room already holds one: a
+            // later grant is the room's decision and a rejoin does not quietly undo it.
+            HostFrame::Join => {
+                self.roles.entry(peer.actor.clone()).or_insert(peer.role);
+                vec![self.welcome()]
+            }
             HostFrame::Submit { set } => {
                 // A set is authored by the peer that authenticated, never by a name it typed in.
                 // Without this a peer could borrow another's presentation lock and history.
@@ -153,7 +192,7 @@ impl Host {
                 // table it is gated by. The same set goes back out as an `Apply` for the other
                 // replicas; a relay delivers it to every peer but the author.
                 let echo = set.clone();
-                match self.session.submit_locked(peer.gate(), &self.locks, set, now) {
+                match self.session.submit_locked(self.gate_of(peer), &self.locks, set, now) {
                     Ok(accepted) => vec![
                         HostFrame::Accepted { version: accepted.version, replayed: accepted.replayed },
                         HostFrame::Apply { version: accepted.version, set: echo },
@@ -181,7 +220,7 @@ impl Host {
             // submit. A viewer is refused at the seam; a live foreign lock answers its holder so
             // the peer can retry after the expiry instead of guessing.
             HostFrame::Lock { scope } => {
-                if let Err(reject) = peer.gate().check_write() {
+                if let Err(reject) = self.gate_of(peer).check_write() {
                     return vec![HostFrame::Rejected { reject }];
                 }
                 match self.locks.acquire(scope.clone(), &peer.actor, now) {
@@ -206,7 +245,7 @@ impl Host {
 
     /// Take a scope lock for `peer`, refusing a viewer. A reconnect under the same actor refreshes.
     pub fn acquire(&mut self, peer: &Peer, scope: Scope, now: u64) -> Result<HeldLock, Reject> {
-        self.session.acquire_lock(peer.gate(), &mut self.locks, scope, &peer.actor, now)
+        self.session.acquire_lock(self.gate_of(peer), &mut self.locks, scope, &peer.actor, now)
     }
 
     /// Drop one scope lock the peer holds. Returns whether it did.

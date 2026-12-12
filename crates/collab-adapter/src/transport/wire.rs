@@ -91,6 +91,17 @@ impl AuthError {
         AuthError { code: "wrong_doc", message: "the token is for another document", retryable: false }
     }
 
+    /// The grant behind this ticket was revoked. The same ticket cannot be retried; the cabinet
+    /// must issue a new one, which is a new `sid`.
+    pub fn revoked() -> Self {
+        AuthError { code: "revoked", message: "the access was revoked; a new ticket is required", retryable: false }
+    }
+
+    /// The owner ended the collaboration session. There is nothing to rejoin.
+    pub fn closed() -> Self {
+        AuthError { code: "closed", message: "the room was closed by its owner", retryable: false }
+    }
+
     pub fn unsupported(message: &'static str) -> Self {
         AuthError { code: "unsupported", message, retryable: false }
     }

@@ -43,19 +43,26 @@ fn key(document: &Presentation) -> ShapeKey {
 }
 
 fn claims(sub: &str, role: Role) -> Claims {
-    Claims { sub: sub.into(), app: APP.into(), doc: DOC.into(), role, sid: format!("sid-{sub}"), exp: u64::MAX }
+    claims_with(sub, role, &format!("sid-{sub}"))
+}
+
+fn claims_with(sub: &str, role: Role, sid: &str) -> Claims {
+    Claims { sub: sub.into(), app: APP.into(), doc: DOC.into(), role, sid: sid.into(), exp: u64::MAX }
 }
 
 /// A token table: the verifier a host would plug in. `bad` is not a key, so it fails like an
-/// expired ticket.
+/// expired ticket. `alice-new-ticket` is the same account on a freshly issued cabinet session, so
+/// it survives a revocation of `alice-token`.
 struct Tokens(BTreeMap<&'static str, Claims>);
 
 impl Tokens {
     fn new() -> Self {
         let mut table = BTreeMap::new();
         table.insert("alice-token", claims("alice", Role::Editor));
+        table.insert("alice-new-ticket", claims_with("alice", Role::Editor, "sid-alice-2"));
         table.insert("bob-token", claims("bob", Role::Editor));
         table.insert("vic-token", claims("vic", Role::Viewer));
+        table.insert("owner-token", claims("owner", Role::Owner));
         Tokens(table)
     }
 }
@@ -171,6 +178,14 @@ impl Net {
             ..PresenceFrame::default()
         };
         let Some(bytes) = self.clients.get_mut(id).ok_or(WireError::State("no client"))?.publish(frame)? else {
+            return Ok(());
+        };
+        self.send(id, bytes)?;
+        self.pump()
+    }
+
+    fn lock(&mut self, id: &str, scope: deckcraft_collab_adapter::Scope) -> Result<(), WireError> {
+        let Some(bytes) = self.clients.get_mut(id).ok_or(WireError::State("no client"))?.lock(scope)? else {
             return Ok(());
         };
         self.send(id, bytes)?;
@@ -300,6 +315,118 @@ fn a_viewer_is_refused_on_the_wire_but_reads() {
     assert_eq!(net.server.version(), 0);
     net.publish("vic", 1).expect("a viewer publishes presence");
     assert!(net.events("vic").is_empty(), "presence is not failed back");
+}
+
+#[test]
+fn a_demoted_editor_is_refused_on_its_next_frame() {
+    let mut net = Net::new();
+    net.join("alice", "alice-token").expect("alice");
+    net.join("bob", "bob-token").expect("bob");
+    net.lock("alice", deckcraft_collab_adapter::Scope::presentation()).expect("alice takes the slide list");
+    let held = net.events("alice").into_iter().any(|event| matches!(event, ClientEvent::Locked { holder: None, .. }));
+    assert!(held, "the editor holds the scope");
+
+    // The room demotes the live peer; its next frame is gated with the new role, no reconnect.
+    assert_eq!(net.server.grant("alice", Role::Viewer), Some(Role::Editor));
+
+    // A viewer may not hold a structural lock, so the demotion released it.
+    net.lock("bob", deckcraft_collab_adapter::Scope::presentation()).expect("bob asks for it");
+    let granted = net.events("bob").into_iter().any(|event| matches!(event, ClientEvent::Locked { holder: None, .. }));
+    assert!(granted, "the demoted peer's scope is free");
+
+    // Its next set is refused and the room does not move.
+    net.submit_text("alice", "after the demotion").expect("sent");
+    let reject = net
+        .events("alice")
+        .into_iter()
+        .find_map(|event| match event {
+            ClientEvent::Rejected { reject } => Some(reject),
+            _ => None,
+        })
+        .expect("the room refuses a viewer");
+    assert_eq!(reject.code, RejectCode::Forbidden);
+    assert_eq!(net.server.version(), 0, "a refused set moves nothing");
+
+    // The demotion survives a reconnect on the old ticket: the roster, not the token, decides.
+    net.disconnect("alice").expect("the socket drops");
+    net.now = retry_delay(1);
+    net.reconnect("alice").expect("alice reconnects");
+    net.events("alice"); // the reconnect re-asks for the scope it held and is refused
+    net.submit_text("alice", "still refused").expect("sent");
+    let reject = net
+        .events("alice")
+        .into_iter()
+        .find_map(|event| match event {
+            ClientEvent::Rejected { reject } => Some(reject),
+            _ => None,
+        })
+        .expect("the reconnect does not restore the write");
+    assert_eq!(reject.code, RejectCode::Forbidden);
+}
+
+#[test]
+fn a_revoked_editor_is_closed_and_cannot_rejoin_with_the_same_ticket() {
+    let mut net = Net::new();
+    net.join("alice", "alice-token").expect("alice");
+    net.join("bob", "bob-token").expect("bob");
+    net.publish("alice", 3).expect("presence");
+    assert!(net.clients.get("bob").expect("bob").presence().latest().any(|entry| entry.actor == "alice"), "bob sees alice");
+
+    let deliveries = net.server.revoke("alice", "access revoked").expect("revoke");
+    net.route(deliveries);
+    net.pump().expect("deliveries");
+
+    assert!(!net.server.has_peer("alice"), "the revoked socket is gone");
+    let closed = net.events("alice").into_iter().any(|event| matches!(event, ClientEvent::Closed { retryable: false, .. }));
+    assert!(closed, "the revoked participant is closed with a reason");
+    assert!(matches!(net.status("alice"), Status::Error { retryable: false, .. }), "it does not retry");
+
+    // The other participants lose its presence entry, through the removal frame the host fans out.
+    let removed = net.events("bob").into_iter().any(|event| match event {
+        ClientEvent::Presence { frame } => frame.removed.iter().any(|removal| removal.actor == "alice"),
+        _ => false,
+    });
+    assert!(removed, "bob is told alice's session ended");
+    assert!(net.clients.get("bob").expect("bob").presence().latest().all(|entry| entry.actor != "alice"), "alice's presence entry is gone");
+
+    // The revoked ticket cannot rejoin; a ticket the cabinet issues afterwards is a new `sid`.
+    let error = net.join("alice", "alice-token").expect_err("the revoked ticket is refused");
+    assert!(matches!(error, WireError::Auth(AuthError { code: "revoked", .. })));
+    net.join("alice-new", "alice-new-ticket").expect("a new ticket is admitted again");
+}
+
+#[test]
+fn only_the_owner_closes_the_room() {
+    let mut net = Net::new();
+    net.join("bob", "bob-token").expect("bob");
+    net.join("owner", "owner-token").expect("owner");
+
+    // An editor cannot close: its own socket is answered and nothing moves.
+    let answer = net.server.close("bob", "not mine to end").expect("answered");
+    net.route(answer);
+    net.pump().expect("deliveries");
+    let code = net
+        .events("bob")
+        .into_iter()
+        .find_map(|event| match event {
+            ClientEvent::Error { code, .. } => Some(code),
+            _ => None,
+        })
+        .expect("a refusal");
+    assert_eq!(code, "forbidden");
+    assert!(!net.server.is_closed(), "a stranger's request closes nothing");
+    assert!(net.server.has_peer("owner"));
+
+    // The owner ends the session: every socket is closed and nobody joins afterwards.
+    let deliveries = net.server.close("owner", "the owner ended the session").expect("closed");
+    net.route(deliveries);
+    net.pump().expect("deliveries");
+    assert!(net.server.is_closed());
+    for id in ["bob", "owner"] {
+        assert!(matches!(net.status(id), Status::Error { retryable: false, .. }), "{id} is closed");
+    }
+    let error = net.join("carol", "bob-token").expect_err("a closed room admits nobody");
+    assert!(matches!(error, WireError::Auth(AuthError { code: "closed", .. })));
 }
 
 #[test]

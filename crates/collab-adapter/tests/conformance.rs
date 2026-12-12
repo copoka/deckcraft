@@ -1242,6 +1242,44 @@ fn the_host_bridge_dispatches_frames_and_hands_a_join_the_snapshot() {
 }
 
 #[test]
+fn a_role_change_on_the_host_gates_the_next_frame_and_a_revocation_ends_the_grant() {
+    let document = seed();
+    let (_, shape) = first_slide(&document);
+    let mut host = Host::new(session_from(&document), LockTable::new(30));
+    let alice = Peer::new("alice", Role::Editor);
+    let bob = Peer::new("bob", Role::Editor);
+    host.receive(&alice, HostFrame::Join, 0);
+    host.receive(&bob, HostFrame::Join, 1);
+    host.acquire(&alice, Scope::presentation(), 1).expect("alice takes the slide list");
+
+    // The room demotes the live peer: its next frame is gated with the new role, and the lock a
+    // viewer may not hold is released for somebody who writes.
+    assert_eq!(host.grant("alice", Role::Viewer), Some(Role::Editor));
+    let edit = ChangeSet::new("alice:90", 0, "alice", vec![Op::TextSet { shape, text: "late".into() }]);
+    let answer = host.receive(&alice, HostFrame::Submit { set: edit }, 2).remove(0);
+    let HostFrame::Rejected { reject } = answer else { panic!("a demoted viewer cannot edit") };
+    assert_eq!(reject.code, RejectCode::Forbidden);
+    host.acquire(&bob, Scope::presentation(), 2).expect("the demoted scope is free");
+
+    // A promotion applies just as immediately, and the owner is the role that may end the room.
+    host.grant("bob", Role::Owner);
+    assert_eq!(host.role_of("bob"), Some(Role::Owner));
+    assert!(Role::Owner.may_close());
+    assert!(!Role::Editor.may_close());
+
+    // Revocation drops the role, the locks and the presence, and names the removal for the others.
+    host.session_mut().presence_mut().publish("alice", PresenceKind::Slide, json!(2));
+    let HostFrame::Presence { frame } = host.revoke("alice") else { panic!("a revocation is announced") };
+    assert_eq!(frame.removed[0].actor, "alice");
+    assert_eq!(host.role_of("alice"), None);
+    assert_eq!(host.session().presence().get("alice", PresenceKind::Slide), None);
+
+    // A rejoin records the ticket's role again; refusing the old ticket is the transport's job.
+    host.receive(&alice, HostFrame::Join, 3);
+    assert_eq!(host.role_of("alice"), Some(Role::Editor));
+}
+
+#[test]
 fn a_shape_box_step_converges_and_is_undone() {
     let document = seed();
     let (_, shape) = first_slide(&document);

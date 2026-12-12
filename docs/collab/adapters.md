@@ -266,8 +266,10 @@ On top of the sixth, still one crate and no wire byte the host owns:
    the base document, journal and etag behind a `CommitSink`, and `Session::compact` bounds the
    journal. The cabinet callback and the desktop "save to cabinet" command remain outside this
    repository; the sink is the seam they plug into.
-6. **Roles.** The viewer is refused at the session and still receives; the owner-only close is
-   part of the seam (`Role::may_close`) and lands with the room.
+6. **Roles.** The viewer is refused at the session and still receives. A role change on the live
+   room gates the next frame (`Host::grant`), a revocation closes the participant and blocks its
+   ticket (`Host::revoke`, `RoomServer::revoke`), and the owner ends the session through
+   `Role::may_close` (`RoomServer::close`) — all in, see "Roles and revocation" below.
 7. **The host bridge.** `Host` dispatches `HostFrame`s into the session and the lock table and
    frames the answers back; the socket, relay and JWT stay with the host.
 
@@ -756,3 +758,26 @@ a copy.
   `cargo xtask wasm` checks the adapter (its browser link) alongside the UI crate.
 
 **Next:** the shared `craft-crdt` behind the adapter's `Texts` address.
+
+## Roles and revocation (2026-12-12)
+
+The roles half of TASK.md §5, on the contract already pinned (`craft-live` `bd573ed6`) and inside
+the existing envelope: no new message type and no contract edit.
+
+- **The room's roster.** `Host` keeps `actor -> Role`. A join records the role the host resolved;
+  after that the room owns it. `Host::grant(actor, role)` changes it and every frame the actor
+  sends next is gated with the new role — an editor demoted to a viewer is refused at once, no
+  reconnect — and a demotion releases the scope locks a viewer may not hold. The roster wins over
+  a still-valid old ticket on reconnect.
+- **Revocation.** `RoomServer::revoke(actor, reason)` closes every live socket of the actor with a
+  non-retryable `Close`, drops its locks and presence (`Host::revoke`) and fans the presence
+  removal out to the remaining peers. The revoked grant (`actor`, cabinet `sid`) is remembered, so
+  the same ticket is refused at `accept` with the `revoked` auth error; a ticket the cabinet issues
+  afterwards is a new `sid` and is admitted again.
+- **Owner-only close.** `RoomServer::close(by, reason)` checks `Role::may_close` on the room's
+  roster: an editor's request is answered with a `Forbidden` error on its own socket and changes
+  nothing, while the owner's closes every socket non-retryably and the room refuses further joins.
+- **Tests.** Four: a demoted editor is refused on its next frame and after a reconnect, and its
+  released lock is free; a revoked editor is closed, its presence removal reaches the others, the
+  old ticket is refused and a new one is admitted; a stranger's close is forbidden and the owner's
+  closes the room; the `Host` roster/grant/revoke contract is a conformance case.

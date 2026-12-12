@@ -10,9 +10,9 @@
 //! another. A connection whose token expires is retired with a retryable `Close`: the cabinet
 //! issues a new token and the client reconnects under the same actor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::contract::Reject;
+use crate::contract::{Reject, Role};
 use crate::host::{Host, HostFrame, Peer};
 
 use super::wire::{AuthError, Authenticator, Claims, ClientMsg, ServerMsg, Token, WireError};
@@ -46,10 +46,12 @@ impl Delivery {
     }
 }
 
-/// One authenticated socket: the identity and when its token expires.
+/// One authenticated socket: the identity, the cabinet session its ticket was issued for, and
+/// when the ticket expires.
 #[derive(Clone, Debug)]
 struct Connected {
     peer: Peer,
+    sid: String,
     expires_at: u64,
 }
 
@@ -61,17 +63,25 @@ pub struct RoomServer<A: Authenticator> {
     app: String,
     doc: String,
     peers: BTreeMap<String, Connected>,
+    /// Grants (`actor`, cabinet `sid`) whose access was revoked: the same ticket cannot rejoin.
+    /// A ticket the cabinet issues afterwards is a new `sid` and is admitted again.
+    revoked: BTreeSet<(String, String)>,
+    /// The owner ended the session; no new socket is admitted.
+    closed: bool,
 }
 
 impl<A: Authenticator> RoomServer<A> {
     pub fn new(host: Host, auth: A, app: impl Into<String>, doc: impl Into<String>) -> Self {
-        RoomServer { host, auth, app: app.into(), doc: doc.into(), peers: BTreeMap::new() }
+        RoomServer { host, auth, app: app.into(), doc: doc.into(), peers: BTreeMap::new(), revoked: BTreeSet::new(), closed: false }
     }
 
     /// The first frame on a socket. Answers the identity and the join state; refuses a token for
     /// another application, another document or another account's client id. `now` is the token
     /// clock (seconds), the same tick the socket loop passes to [`RoomServer::receive`].
     pub fn accept(&mut self, bytes: &[u8], now: u64) -> Result<Vec<Delivery>, WireError> {
+        if self.closed {
+            return Err(WireError::Auth(AuthError::closed()));
+        }
         let ClientMsg::Auth { token, client_id, app, doc, .. } = ClientMsg::decode(bytes)? else {
             return Err(WireError::Protocol("the first frame must be auth".into()));
         };
@@ -85,6 +95,11 @@ impl<A: Authenticator> RoomServer<A> {
             return Err(WireError::Auth(AuthError::wrong_doc()));
         }
         let claims = self.authenticate(&token, now)?;
+        // A revoked grant is refused even though the signature still verifies: the ticket was
+        // valid when it was issued, and only a new one admits the account again.
+        if self.revoked.contains(&(claims.sub.clone(), claims.sid.clone())) {
+            return Err(WireError::Auth(AuthError::revoked()));
+        }
         if let Some(existing) = self.peers.get(&client_id) {
             // A client id belongs to the account that registered it (ADR WC-0005). The same
             // identity reconnecting retires the old connection; another account is refused.
@@ -92,21 +107,17 @@ impl<A: Authenticator> RoomServer<A> {
                 return Err(WireError::Auth(AuthError::invalid("client id belongs to another account")));
             }
         }
-        let peer = Peer::new(claims.sub.clone(), claims.role);
+        // The room's roster wins over the ticket once it holds a role: a grant or a demotion is
+        // the room's decision, and a still-valid old ticket must not undo it on reconnect.
+        let role = self.host.role_of(&claims.sub).unwrap_or(claims.role);
+        let peer = Peer::new(claims.sub.clone(), role);
         let welcome = self.host.receive(&peer, HostFrame::Join, now).into_iter().next().unwrap_or_else(|| self.host.welcome());
         let version = self.host.session().version();
-        self.peers.insert(client_id.clone(), Connected { peer, expires_at: claims.exp });
+        self.peers.insert(client_id.clone(), Connected { peer, sid: claims.sid.clone(), expires_at: claims.exp });
         Ok(vec![
             Delivery::one(
                 client_id.clone(),
-                &ServerMsg::Welcome {
-                    actor: claims.sub,
-                    session_id: claims.sid,
-                    role: claims.role,
-                    app: self.app.clone(),
-                    version,
-                    expires_at: claims.exp,
-                },
+                &ServerMsg::Welcome { actor: claims.sub, session_id: claims.sid, role, app: self.app.clone(), version, expires_at: claims.exp },
             )?,
             Delivery::one(client_id, &ServerMsg::Frame { frame: welcome })?,
         ])
@@ -187,6 +198,76 @@ impl<A: Authenticator> RoomServer<A> {
         let Some(connection) = self.peers.remove(client_id) else { return Ok(Vec::new()) };
         self.host.session_mut().presence_mut().remove_actor(&connection.peer.actor);
         Ok(vec![Delivery::all(&ServerMsg::Left { client_id: client_id.to_string() })?])
+    }
+
+    /// Change a participant's role on the room's own record. It applies to that participant's
+    /// next frame — an editor demoted to a viewer is refused at once, without a reconnect — and a
+    /// demotion releases the scope locks a viewer may not hold. The previous role is returned when
+    /// the room had one.
+    pub fn grant(&mut self, actor: &str, role: Role) -> Option<Role> {
+        self.host.grant(actor, role)
+    }
+
+    /// Revoke a participant's access. Every socket of `actor` is closed with a non-retryable
+    /// reason, its locks go, the remaining peers are told its presence left, and the ticket
+    /// (`actor`, cabinet `sid`) is remembered so the same ticket cannot rejoin. A ticket the
+    /// cabinet issues after the revocation carries a new `sid` and is admitted again.
+    pub fn revoke(&mut self, actor: &str, reason: impl Into<String>) -> Result<Vec<Delivery>, WireError> {
+        let reason = reason.into();
+        let gone: Vec<(String, String)> = self
+            .peers
+            .iter()
+            .filter(|(_, connection)| connection.peer.actor == actor)
+            .map(|(id, connection)| (id.clone(), connection.sid.clone()))
+            .collect();
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The host drops the role, every lock of the actor and its presence, answering with the
+        // removal frame the remaining replicas apply.
+        let removal = self.host.revoke(actor);
+        let mut out = Vec::with_capacity(gone.len() * 2 + 1);
+        for (client_id, sid) in gone {
+            self.revoked.insert((actor.to_string(), sid));
+            self.peers.remove(&client_id);
+            out.push(Delivery::one(client_id.clone(), &ServerMsg::Close { reason: reason.clone(), retryable: false })?);
+            out.push(Delivery::all(&ServerMsg::Left { client_id })?);
+        }
+        out.push(Delivery::all(&ServerMsg::Frame { frame: removal })?);
+        Ok(out)
+    }
+
+    /// The owner ends the collaboration session (`Role::may_close`). Every socket is closed with
+    /// a non-retryable reason, the room refuses a new join, and a non-owner's request changes
+    /// nothing: it is answered with a `Forbidden` error on its own socket.
+    pub fn close(&mut self, by: &str, reason: impl Into<String>) -> Result<Vec<Delivery>, WireError> {
+        let Some(connection) = self.peers.get(by) else {
+            return Err(WireError::Protocol("the socket is not authenticated".into()));
+        };
+        let role = self.host.role_of(&connection.peer.actor).unwrap_or(connection.peer.role);
+        if !role.may_close() {
+            return Ok(vec![Delivery::one(
+                by,
+                &ServerMsg::Error { code: "forbidden".into(), message: "only the owner may close the room".into(), retryable: false },
+            )?]);
+        }
+        let reason = reason.into();
+        let gone: Vec<String> = self.peers.keys().cloned().collect();
+        let mut out = Vec::with_capacity(gone.len() * 2);
+        for client_id in gone {
+            if let Some(connection) = self.peers.remove(&client_id) {
+                self.host.leave(&connection.peer);
+            }
+            out.push(Delivery::one(client_id.clone(), &ServerMsg::Close { reason: reason.clone(), retryable: false })?);
+            out.push(Delivery::all(&ServerMsg::Left { client_id })?);
+        }
+        self.closed = true;
+        Ok(out)
+    }
+
+    /// Whether the owner ended the session; a closed room admits nobody.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn version(&self) -> u64 {
