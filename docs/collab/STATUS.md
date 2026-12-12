@@ -872,3 +872,31 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
   Log `.craft/artifacts/20261212/deckcraft-gate-contract-6602ec29.log`.
 - **Budget.** The contract commit is 533 changed lines; the review-round merge is its own commit.
   Next: the shared `craft-crdt` behind `Texts` and the relay on the shared side (`craft-libs#3235`).
+
+## 2026-12-12 — the first shared relay and text backends (craft-libs PR #8201)
+
+- **Branch.** `feat/live-relay-crdt` in `copoka/craft-libs`, stacked on the contract commit
+  `bd573ed6` (#8139): one commit `269f4327`, 13 files, +1217, `.github` untouched. `#8139` is
+  untouched; PR #8201 is `MERGEABLE` against `main`, and its diff shrinks to the two crates once
+  #8139 merges.
+- **`craft-live-relay`.** One document's relay over `craft_live::Session`: ordered submission,
+  opaque scope locks with a TTL on a logical clock, a relay-granted replica per session, a journal
+  append before the sequence is acknowledged, and `Join::After`/`Join::Session` replay (tail,
+  replica, locks; a position past the counter is `SequenceAhead`). A restart rebuilds the counter
+  and history from the same journal; a gap, corrupt entry or read error refuses it, an append error
+  does not move the sequence. `Presence` rides the same room, ephemeral and outside the journal.
+- **Wire envelope.** Format version, durable `Sequence`, and `Command`/`Crdt`/`Frame` with
+  length-prefixed bytes; payloads stay opaque and a frame returns byte for byte. Truncation, a
+  foreign magic/version/tag, non-UTF-8 names, trailing bytes and an over-limit field are refused
+  before an allocation.
+- **`craft-crdt`.** RGA text behind `craft_live::Texts`: causal inserts, `ElementId` sibling order,
+  tombstones, idempotent resend, a conflicting id rejected; `CrdtTexts` keeps the opaque contract
+  state in step with the reference engine. A 240-step interleaved trace matches the reference
+  engine at every step.
+- **Tests — 24.** 8 wire, 9 relay (tail, locks, viewer, restart, failing and corrupt journal,
+  reconnect, expiry, foreign document) and 7 text (convergence, resend,
+  tombstone-before-insert, conflicting id, store, trace). Crate gate: fmt, clippy
+  `--all-targets -D warnings`, test, `metadata --locked`.
+- **Next.** Merge #8139 then #8201; re-pin the adapter to merged `craft-live`; route the relay's
+  envelope through the cabinet transport and back the adapter's text with `craft-crdt`.
+
