@@ -993,3 +993,18 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **Budget.** The slice is a move (`live.rs`, `capture.rs` renamed) plus ~300 changed lines, under
   the 1 500 line limit. #2791 is still `MERGEABLE` (`ff1e9ac5`, 0 unresolved). **Next:** the shared
   `craft-crdt` behind the adapter's `Texts` address, then a re-pin on merged `craft-live`/`craft-crdt`.
+
+## 2026-12-12 — the truth carries the shared pump
+
+- **Fast-forward.** `collab/integration` moves `b3eb17bb` → `5024028a`, a fast-forward of
+  `collab/app-web-pump` (8 commits: the socket room `15caf626`, the document half
+  `b34ea497`/`f4241767`, one pump in the UI crate `aa673d10`, gate-only `8bd459f9`, docs
+  `5024028a`). Nothing was rewritten; `.github` and the `craft-live` pin `bd573ed6` are
+  untouched.
+- **Gate.** 8/8 stands on `8bd459f9` (fmt, pdf-deps, clippy, test **2553 passed, 0 failed,
+  2 skipped**, doctest, assets, layers, wasm; log
+  `../.craft/artifacts/20261212/deckcraft-gate-app-web-pump.log`). Only docs sit above it, so the
+  move needs no new gate.
+- **PR #2791** is untouched: `ff1e9ac5`, `MERGEABLE`, 0 unresolved.
+- **Next.** The shared `craft-crdt` behind the adapter's `Texts` address, then a re-pin on merged
+  `craft-live`/`craft-crdt`.
