@@ -14,7 +14,7 @@ workspace = true
 default = []
 # The in-process collaboration room and the participants pane. Native only: the adapter is not a
 # wasm crate. Off by default, so an ordinary build is the single-user editor unchanged.
-collab = ["dep:deckcraft-collab-adapter"]
+collab = ["dep:deckcraft-collab-adapter", "deckcraft-ui-egui/collab"]
 
 [dependencies]
 craft-nightly = { workspace = true }

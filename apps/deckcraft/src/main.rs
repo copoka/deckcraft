@@ -68,10 +68,10 @@ struct App {
     /// feature only; `None` in a single-user build).
     #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
     room: Option<collab::Room>,
-    /// The live room the host bridge's session opened. `None` is a plain launch: the app is the
-    /// single-user editor, or uses the in-process room `room` above.
+    /// The host-bridge session's live room, driven by the shared pump (`deckcraft_ui_egui`). Empty
+    /// on a plain launch: the app is the single-user editor, or uses the in-process room above.
     #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
-    live: Option<collab::live::Live>,
+    pump: deckcraft_ui_egui::collab::live::SessionPump,
 }
 
 impl eframe::App for App {
@@ -104,14 +104,23 @@ impl eframe::App for App {
 #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
 impl App {
     /// Keep the room in step with the window. With a host-bridge session (`?host=parent` on the
-    /// web, `DECKCRAFT_COLLAB_SESSION` on the desktop) the app drives the live transport on its
-    /// own tick: announce a state change once, read the room on the pump's cadence, and put the
-    /// transport's state in the pane's status line. Without a session the in-process room still
-    /// serves the single-user participants pane, exactly as before.
+    /// web, `DECKCRAFT_COLLAB_SESSION` on the desktop) the shared pump drives the live transport
+    /// on this pass: it opens the room on the open document, announces a state change once, reads
+    /// the room on its cadence, and puts the transport's state in the pane's status line. Without
+    /// a session the in-process room still serves the single-user participants pane, exactly as
+    /// before.
     fn tick_collab(&mut self, ctx: &egui::Context) {
         use deckcraft_ui_egui::presence::PANE;
         // The host has a room to offer, so the pane command is allowed to open it.
         self.app.collab_ready = true;
+        let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
+        // The socket owns the document, the locks and the presence when there is a session; the
+        // in-process room would take the same captured edits, so it stays closed.
+        if self.pump.tick(&mut self.app, ctx, elapsed).is_some() {
+            self.room = None;
+            self.drain_presence_focus();
+            return;
+        }
         let uid = self.app.session.active().map(|d| d.uid);
         if uid.is_none() || self.room.as_ref().is_some_and(|room| Some(room.uid()) != uid) {
             // A closed or replaced document ends the room: its locks and presence go with it, and
@@ -120,62 +129,6 @@ impl App {
             self.app.capture_local_edits = false;
             self.app.local_edits.clear();
             self.app.presence = Default::default();
-        }
-        if let Some(session) = self.app.collab_session.clone() {
-            // The live transport is the room now: a replaced document closes it, and a new one
-            // reopens it on the next pass.
-            if uid.is_none() || self.live.as_ref().is_some_and(|live| Some(live.uid()) != uid) {
-                self.live = None;
-                self.app.capture_local_edits = false;
-                self.app.local_edits.clear();
-            }
-            if self.live.is_none()
-                && let Some(uid) = uid
-            {
-                match collab::live::Live::open(&session, uid) {
-                    Ok(live) => {
-                        self.live = Some(live);
-                        // The live room is the document's editor from here: every command the UI
-                        // runs is captured and travels the socket.
-                        self.app.capture_local_edits = true;
-                        self.app.local_edits.clear();
-                    }
-                    Err(error) => {
-                        log::warn!("collab: could not open the live room: {error}");
-                        self.app.set_status(format!("Collaboration: {error}"));
-                    }
-                }
-            }
-            // With a live room the socket owns the document, the locks and the presence; the
-            // in-process room would take the same captured edits, so it stays closed.
-            self.room = None;
-            if let Some(live) = self.live.as_mut() {
-                let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
-                let step = live.tick(&mut self.app, elapsed);
-                if let Some(status) = step.status.as_ref() {
-                    let link = collab::live::link_state(status);
-                    self.app.set_collab_link(link);
-                    // The pump polls rather than waits for a push: keep the cadence alive while a
-                    // shared document is open. A single-user app still sleeps between frames.
-                    ctx.request_repaint_after(collab::live::ROOM_INTERVAL);
-                    match step.room {
-                        Some(Ok(room)) => self.app.presence = collab::live::view(&session, &room, link),
-                        Some(Err(reason)) => self.app.set_status(format!("Collaboration: {reason}")),
-                        None => {}
-                    }
-                    // A fatal answer closes the room: the document goes back to single-user and
-                    // stops capturing, rather than queueing edits nobody will send.
-                    if matches!(status, deckcraft_collab_adapter::Status::Closed)
-                        || matches!(status, deckcraft_collab_adapter::Status::Error { retryable: false, .. })
-                    {
-                        self.live = None;
-                        self.app.capture_local_edits = false;
-                        self.app.local_edits.clear();
-                    }
-                }
-            }
-            self.drain_presence_focus();
-            return;
         }
         if uid.is_some() && self.app.ui.pane.as_deref() == Some(PANE) && self.room.is_none() {
             match collab::Room::open(&mut self.app, "me", "Me") {
@@ -634,7 +587,7 @@ fn main() -> eframe::Result {
                 app.start_show(0, false);
             }
             #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
-            if let Some(session) = collab::live::env_session() {
+            if let Some(session) = collab::env_session() {
                 app.apply_collab_session(session);
             }
             Ok(Box::new(App {
@@ -644,7 +597,7 @@ fn main() -> eframe::Result {
                 #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
                 room: None,
                 #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
-                live: None,
+                pump: Default::default(),
             }))
         }),
     );
@@ -699,7 +652,7 @@ mod tests {
             #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
             room: None,
             #[cfg(all(feature = "collab", not(target_arch = "wasm32")))]
-            live: None,
+            pump: Default::default(),
         };
         assert_eq!(runs.get(), 0);
         app.app.leave();

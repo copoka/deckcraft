@@ -12,7 +12,6 @@
 //! editor unchanged: no room, no presence, the participants pane refused.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use deckcraft_collab_adapter::{
     ChangeSet, Host, HostFrame, LockTable, Op, Peer, PresenceEntry, PresenceFrame, PresenceKind, Reject, Role, Scope, Session as CollabSession,
@@ -20,14 +19,13 @@ use deckcraft_collab_adapter::{
 };
 use deckcraft_engine::{DocState, Session as Engine, Target};
 use deckcraft_geom::Point;
-use deckcraft_model::Presentation;
 use deckcraft_ui_egui::SlideApp;
+use deckcraft_ui_egui::collab::HostSession;
+use deckcraft_ui_egui::collab::adopt_document;
+use deckcraft_ui_egui::collab::capture;
 use deckcraft_ui_egui::presence::{LinkState, Participant, ParticipantRole, PresenceView, RemoteMark};
 use egui::Color32;
 use serde_json::{Value, json};
-
-mod capture;
-pub mod live;
 
 /// The colour a peer's frame, caret and label use, chosen from the actor id alone so a replica or
 /// a restart shows the same colour.
@@ -390,27 +388,14 @@ impl Room {
     }
 }
 
-/// Put the room's document into the application's engine and clamp what the old document selected.
-/// The engine's undo stack goes with the replaced document: a collaborative session's undo is the
-/// adapter's per-actor history, and an engine entry would restore a document the room never had.
-fn adopt_document(app: &mut SlideApp, document: &Arc<Presentation>) {
-    let Some(d) = app.session.active_mut() else { return };
-    if Arc::ptr_eq(&d.doc, document) {
-        return;
-    }
-    d.doc = document.clone();
-    d.revision = d.revision.saturating_add(1);
-    d.history = Default::default();
-    d.composition = None;
-    let slides = d.doc.slides.len();
-    d.selection.slide = d.selection.slide.min(slides.saturating_sub(1));
-    d.selection.slides.clear();
-    d.selection.target = Target::Slides;
-    let Some(slide) = d.doc.slides.get(d.selection.slide) else { return };
-    let shapes = &slide.shapes;
-    d.selection.shapes.retain(|id| deckcraft_model::find_shape(shapes, *id).is_some());
-    d.selection.text = None;
-    d.selection.cells = None;
+/// The host bridge's session from the desktop environment. The cabinet's desktop wrapper passes
+/// the same object the iframe receives in `deckcraft:session`; a plain launch has none. This stays
+/// in the desktop app: the web shell hears the same message from its parent page instead.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn env_session() -> Option<HostSession> {
+    let raw = std::env::var("DECKCRAFT_COLLAB_SESSION").ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    HostSession::parse(&value).ok()
 }
 
 /// The transport's link status in the panel's own vocabulary. A fatal error and a reconnect both
@@ -474,13 +459,14 @@ fn color_for(actor: &str) -> Color32 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use deckcraft_collab_adapter::Status as LinkStatus;
     use deckcraft_ui_egui::Platform;
     use deckcraft_ui_egui::presence::PANE;
     use egui::accesskit::Role as AccessRole;
     use egui_kittest::kittest::Queryable;
-    use std::sync::Arc;
 
     /// The production window on a bare context: in-memory settings, scripted files, no agent link.
     /// The engine session is replaced with a new presentation after the shell is installed.

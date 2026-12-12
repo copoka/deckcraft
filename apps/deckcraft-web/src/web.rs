@@ -112,7 +112,13 @@ pub fn start() {
                     {
                         crate::host::Bridge::set_author(&mut app, &author);
                     }
-                    Ok(Box::new(WebShell { app, bridge: app_bridge, drops }))
+                    Ok(Box::new(WebShell {
+                        app,
+                        bridge: app_bridge,
+                        drops,
+                        #[cfg(feature = "collab")]
+                        pump: Default::default(),
+                    }))
                 }),
             )
             .await;
@@ -166,6 +172,11 @@ struct WebShell {
     bridge: Option<crate::host::Bridge>,
     /// Feeds the files dropped on the canvas into the app's intake once the browser has read them.
     drops: IntakeSender,
+    /// The live room the page's `deckcraft:session` opened. The same pump the desktop runs: it
+    /// dials the cabinet's sync server, shares the captured edits and projects presence. Without
+    /// a session it does nothing, so a page that sends none is the single-user editor.
+    #[cfg(feature = "collab")]
+    pump: deckcraft_ui_egui::collab::live::SessionPump,
 }
 
 impl eframe::App for WebShell {
@@ -179,6 +190,13 @@ impl eframe::App for WebShell {
             }
         }
         self.app.logic(ctx);
+        // The session was applied above; the pump opens the live room on this pass's open
+        // document and keeps the room, the captured edits and the pane in step from here.
+        #[cfg(feature = "collab")]
+        {
+            let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
+            self.pump.tick(&mut self.app, ctx, elapsed);
+        }
         if let Some(bridge) = &self.bridge {
             bridge.report_dirty(&self.app);
         }

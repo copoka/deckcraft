@@ -14,6 +14,11 @@ use serde_json::Value;
 
 use crate::presence::{LinkState, Participant, ParticipantRole, PresenceView};
 
+#[cfg(feature = "collab")]
+pub mod capture;
+#[cfg(feature = "collab")]
+pub mod live;
+
 /// The message the host bridge sends; the app id is the literal prefix (see `INTEGRATION.md` §6).
 pub const SESSION_MESSAGE: &str = "deckcraft:session";
 
@@ -115,6 +120,30 @@ impl HostSession {
             marks: Vec::new(),
         }
     }
+}
+
+/// Put the room's document in front of the user: a peer's accepted set, the welcome snapshot or
+/// the rollback after a refused edit replaces whatever this side had. The engine's history goes
+/// with the replaced document (its undo would restore objects of the old one), and the selection
+/// is clipped to what the new document has.
+pub fn adopt_document(app: &mut crate::SlideApp, document: &std::sync::Arc<deckcraft_model::Presentation>) {
+    let Some(d) = app.session.active_mut() else { return };
+    if std::sync::Arc::ptr_eq(&d.doc, document) {
+        return;
+    }
+    d.doc = document.clone();
+    d.revision = d.revision.saturating_add(1);
+    d.history = Default::default();
+    d.composition = None;
+    let slides = d.doc.slides.len();
+    d.selection.slide = d.selection.slide.min(slides.saturating_sub(1));
+    d.selection.slides.clear();
+    d.selection.target = deckcraft_engine::Target::Slides;
+    let Some(slide) = d.doc.slides.get(d.selection.slide) else { return };
+    let shapes = &slide.shapes;
+    d.selection.shapes.retain(|id| deckcraft_model::find_shape(shapes, *id).is_some());
+    d.selection.text = None;
+    d.selection.cells = None;
 }
 
 fn parse_role(role: &str) -> Result<ParticipantRole, String> {

@@ -1,11 +1,14 @@
-//! The app's live room driver: a joined session over a socket, ticked by the application.
+//! The live room driver both applications share: a joined session over a socket, ticked by the
+//! application. It sits above the adapter and below the two shells (`apps/deckcraft` and
+//! `apps/deckcraft-web`), so the desktop and the browser run one pump and its tests never sleep.
 //!
-//! The in-process [`super::Room`] is the authoritative room for tests and for the single-user
-//! participants pane. When the cabinet embeds DeckCraft (`?host=parent`), the host bridge hands
-//! the app a [`HostSession`] instead: this module turns it into a transport [`Client`] over a
-//! socket, announces the reader's state only when it changes, and reads the room on a fixed
-//! cadence. The pump is time-free — the caller passes the elapsed time — so the desktop and the
-//! browser run the same driver and its tests never sleep.
+//! A launch without a session is the single-user editor: [`SessionPump::tick`] returns `None` and
+//! changes nothing, so the desktop's in-process room keeps its own cycle. When the cabinet embeds
+//! DeckCraft (`?host=parent`), the host bridge hands the app a [`HostSession`] instead: this module
+//! turns it into a transport [`Client`] over the platform's WebSocket link (the adapter supplies
+//! the native socket or the browser `WebSocket` under one name), announces the reader's state only
+//! when it changes, and reads the room on a fixed cadence. The pump is time-free — the caller
+//! passes the elapsed time.
 //!
 //! Nothing here changes the wire or the adapter's envelope: the feed is the adapter's existing
 //! `Client`, and the presence kinds are the ones the in-process room already projects. A
@@ -23,14 +26,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::HostSession;
+use crate::SlideApp;
+use crate::presence::{LinkState, Participant, ParticipantRole, PresenceView};
 use deckcraft_collab_adapter::{
     ChangeSet, Client, ClientEvent, Endpoint, Link, LinkEvent, Op, PresenceFrame, PresenceKind, Role, Scope, Session as CollabSession, Status, Token,
 };
 use deckcraft_engine::{DocState, Target};
 use deckcraft_model::Presentation;
-use deckcraft_ui_egui::SlideApp;
-use deckcraft_ui_egui::collab::HostSession;
-use deckcraft_ui_egui::presence::{LinkState, Participant, ParticipantRole, PresenceView};
 use egui::Color32;
 use serde_json::{Value, json};
 
@@ -637,13 +640,98 @@ fn share_local(app: &mut SlideApp, feed: &mut dyn RoomFeed) -> Result<(), String
     Ok(())
 }
 
-/// The host bridge's session from the desktop environment. The cabinet's desktop wrapper passes
-/// the same object the iframe receives in `deckcraft:session`; a plain launch has none.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn env_session() -> Option<HostSession> {
-    let raw = std::env::var("DECKCRAFT_COLLAB_SESSION").ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    HostSession::parse(&value).ok()
+/// Drives the host-bridge session on every logic pass of the application that embeds DeckCraft.
+///
+/// The pump owns the live room's lifetime: it opens it when the app has a session and an open
+/// document, closes it when the document is replaced or the transport gives a fatal answer, and
+/// keeps the participants pane, its status line and the engine's document in step. A launch
+/// without a session is the single-user editor: [`SessionPump::tick`] returns `None` and touches
+/// nothing, so the in-process room (desktop only) keeps its own cycle.
+#[derive(Default)]
+pub struct SessionPump {
+    live: Option<Live>,
+}
+
+impl SessionPump {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a live room is open.
+    pub fn active(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// The pump over a room the caller already holds, for the tests that need no socket.
+    #[cfg(test)]
+    fn with_live(live: Live) -> Self {
+        Self { live: Some(live) }
+    }
+
+    /// Advance one logic pass by `elapsed`. `None` when the app has no session at all: the
+    /// single-user editor is unchanged.
+    ///
+    /// The cadence is kept alive by a repaint request, because the pump polls the room rather
+    /// than waiting for a push. A failed publish or a refused set comes back in [`Step::status`],
+    /// which the pane shows as `Sync error` instead of leaving `Synced` standing.
+    pub fn tick(&mut self, app: &mut SlideApp, ctx: &egui::Context, elapsed: Duration) -> Option<Step> {
+        let session = app.collab_session.clone()?;
+        let uid = app.session.active().map(|document| document.uid);
+        if self.live.as_ref().is_some_and(|live| Some(live.uid()) != uid) {
+            // A closed or replaced document ends the room: its locks, presence and captures go
+            // with it, so nothing local is queued for a document the socket does not have.
+            self.close(app);
+            app.presence = Default::default();
+        }
+        if self.live.is_none()
+            && let Some(uid) = uid
+        {
+            match Live::open(&session, uid) {
+                Ok(live) => {
+                    self.live = Some(live);
+                    // The live room is the document's editor from here: every command the UI
+                    // runs is captured and travels the socket.
+                    app.capture_local_edits = true;
+                    app.local_edits.clear();
+                }
+                Err(error) => {
+                    log::warn!("collab: could not open the live room: {error}");
+                    app.set_status(format!("Collaboration: {error}"));
+                    // A launch can beat the socket; the room's own cadence is the retry.
+                    ctx.request_repaint_after(ROOM_INTERVAL);
+                }
+            }
+        }
+        let Some(live) = self.live.as_mut() else {
+            return Some(Step::default());
+        };
+        let step = live.tick(app, elapsed);
+        if let Some(status) = step.status.as_ref() {
+            let link = link_state(status);
+            app.set_collab_link(link);
+            match &step.room {
+                Some(Ok(room)) => app.presence = view(&session, room, link),
+                Some(Err(reason)) => app.set_status(format!("Collaboration: {reason}")),
+                None => {}
+            }
+            // A fatal answer closes the room: the document goes back to single-user and stops
+            // capturing, rather than queueing edits nobody will send.
+            if matches!(status, Status::Closed) || matches!(status, Status::Error { retryable: false, .. }) {
+                self.close(app);
+            }
+        }
+        // The pump polls rather than waits for a push: keep the cadence alive while a shared
+        // document is open, so the next read and the next frame's captured edits travel.
+        ctx.request_repaint_after(ROOM_INTERVAL);
+        Some(step)
+    }
+
+    /// Give up the room and stop capturing: the document is local again.
+    fn close(&mut self, app: &mut SlideApp) {
+        self.live = None;
+        app.capture_local_edits = false;
+        app.local_edits.clear();
+    }
 }
 
 /// The local state of the document in front of the user, as the pump announces it.
@@ -941,36 +1029,37 @@ mod tests {
         assert_eq!(room.version, 0, "presence never moves the room version");
     }
 
-    #[test]
-    fn a_failed_publish_is_reported_in_the_link_state() {
-        /// A feed whose socket is live but whose write fails: the pump must surface that instead
-        /// of leaving the pane claim `Synced`.
-        struct FailingFeed;
-        impl RoomFeed for FailingFeed {
-            fn local(&self) -> RoomRow {
-                RoomRow {
-                    actor: "ada@example.com".into(),
-                    name: "Ada".into(),
-                    role: ParticipantRole::Editor,
-                    slide: None,
-                    shapes: Vec::new(),
-                    cursor: None,
-                }
-            }
-            fn status(&self) -> Status {
-                Status::Synced
-            }
-            fn drive(&mut self, _elapsed_ms: u64) -> Result<(), String> {
-                Ok(())
-            }
-            fn publish(&mut self, _state: &State) -> Result<(), String> {
-                Err("the socket dropped".into())
-            }
-            fn read_room(&self) -> Result<RoomSnapshot, String> {
-                Ok(RoomSnapshot { me: self.local(), peers: Vec::new(), version: 0 })
+    /// A feed whose socket is live but whose write fails: the pump must surface that instead of
+    /// leaving the pane claim `Synced`.
+    struct FailingFeed;
+
+    impl RoomFeed for FailingFeed {
+        fn local(&self) -> RoomRow {
+            RoomRow {
+                actor: "ada@example.com".into(),
+                name: "Ada".into(),
+                role: ParticipantRole::Editor,
+                slide: None,
+                shapes: Vec::new(),
+                cursor: None,
             }
         }
+        fn status(&self) -> Status {
+            Status::Synced
+        }
+        fn drive(&mut self, _elapsed_ms: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn publish(&mut self, _state: &State) -> Result<(), String> {
+            Err("the socket dropped".into())
+        }
+        fn read_room(&self) -> Result<RoomSnapshot, String> {
+            Ok(RoomSnapshot { me: self.local(), peers: Vec::new(), version: 0 })
+        }
+    }
 
+    #[test]
+    fn a_failed_publish_is_reported_in_the_link_state() {
         let mut pump = RoomPump::new(Box::new(FailingFeed));
         let step = pump.tick(Duration::ZERO, still(0));
         assert!(matches!(step.status, Some(Status::Error { retryable: true, .. })), "the publish failure is the link state");
@@ -1132,7 +1221,7 @@ mod tests {
 
     /// The production window on a bare context, as the in-process room's tests build it.
     fn test_app(ctx: &egui::Context) -> SlideApp {
-        use deckcraft_ui_egui::Platform;
+        use crate::Platform;
         let host = craft::host::Host::builder(craft::host::AppInfo { id: "deckcraft", name: "DeckCraft", version: "test" })
             .files(Arc::new(craft::host::ScriptedFiles::new()))
             .build();
@@ -1189,5 +1278,65 @@ mod tests {
         assert_eq!(json!(&*app.session.active().expect("a document").doc), json!(&*shared), "the room's document is back");
         let status = app.status.as_ref().expect("a status note").0.clone();
         assert!(status.starts_with("Not shared:"), "the refusal is explained: {status}");
+    }
+
+    #[test]
+    fn a_session_pump_step_brings_the_room_document_and_presence_into_the_app() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.apply_collab_session(session("ada-token", "ada@example.com", "Ada"));
+        let uid = app.session.active().expect("a document").uid;
+        let hub = MockHub::new();
+        let mut bo = feed(&hub, "bo-token", "bo@example.com", "Bo");
+        bo.drive(0).expect("bo connects");
+        let slide = bo.document().expect("bo's replica").slides[0].id.0;
+        bo.submit(vec![Op::Notes { slide: deckcraft_collab_adapter::SlideKey(slide), text: "Agenda".into() }]).expect("the edit is queued");
+        bo.drive(0).expect("bo's set is accepted");
+        bo.publish(&still(2)).expect("bo's page publishes");
+        bo.drive(0).expect("bo's presence travels");
+
+        let mut pump = SessionPump::with_live(Live::with(uid, Box::new(feed(&hub, "ada-token", "ada@example.com", "Ada"))));
+        let step = pump.tick(&mut app, &ctx, Duration::ZERO).expect("the app has a session");
+        assert!(pump.active(), "the live room is the document's editor");
+        assert!(app.capture_local_edits, "commands are captured for the socket");
+        // The welcome snapshot carries Bo's accepted set: the replica is the document the app holds.
+        let document = app.session.active().expect("a document").doc.clone();
+        assert_eq!(notes_text(&json!(&*document)), "Agenda", "the room's document reached the engine");
+        let room = step.room.expect("the first tick reads").expect("the room reads");
+        assert_eq!(room.peers.iter().map(|peer| peer.name.as_str()).collect::<Vec<_>>(), vec!["bo@example.com"]);
+        assert_eq!(room.peers[0].slide, Some(2), "Bo's page is in the read");
+        assert!(matches!(app.presence.status, LinkState::Synced), "the pane shows the transport's state");
+        assert_eq!(app.presence.me.as_deref(), Some("ada@example.com"));
+        assert!(
+            app.presence.participants.iter().any(|peer| peer.name == "bo@example.com" && peer.slide == Some(3)),
+            "Bo's row and page reached the pane"
+        );
+    }
+
+    #[test]
+    fn a_refused_publish_is_the_panes_error_state() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.apply_collab_session(session("ada-token", "ada@example.com", "Ada"));
+        let uid = app.session.active().expect("a document").uid;
+        let mut pump = SessionPump::with_live(Live::with(uid, Box::new(FailingFeed)));
+        let step = pump.tick(&mut app, &ctx, Duration::ZERO).expect("the app has a session");
+        assert!(matches!(step.status, Some(Status::Error { retryable: true, .. })), "the publish failure is the step's status");
+        assert_eq!(app.presence.status, LinkState::Error, "the pane says the sync failed instead of claiming `Synced`");
+        assert!(app.status.as_ref().is_some_and(|(note, _)| note.starts_with("Collaboration:")), "the reason reaches the status bar");
+    }
+
+    #[test]
+    fn a_launch_without_a_session_leaves_the_single_user_editor_alone() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.capture_local_edits = false;
+        let before = app.session.active().expect("a document").doc.clone();
+        let mut pump = SessionPump::new();
+        assert!(pump.tick(&mut app, &ctx, Duration::ZERO).is_none(), "no session, no live room");
+        assert!(!pump.active());
+        assert!(!app.capture_local_edits, "nothing is captured for a socket that is not there");
+        assert!(!app.presence.enabled, "the in-process pane is untouched");
+        assert!(Arc::ptr_eq(&before, &app.session.active().expect("a document").doc), "the document did not move");
     }
 }

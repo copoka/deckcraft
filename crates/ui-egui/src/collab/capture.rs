@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::LocalEdit;
 use deckcraft_collab_adapter::{
     CellKey, ChangeSet, EffectChange, EffectsValue, FillValue, Op, RunFormat, Session as CollabSession, ShapeKey, SlideKey,
 };
@@ -25,13 +26,12 @@ use deckcraft_engine::{DocState, Session as Engine};
 use deckcraft_model::style::Shadow;
 use deckcraft_model::text::{Caps, Strike};
 use deckcraft_model::{ColorBase, ColorRef, Effects, Fill, Geom, Paragraph, Presentation, RunProps, ShapeKind, TextBody};
-use deckcraft_ui_egui::LocalEdit;
 
 /// A body the adapter can address: one shape's own text, or one table cell's.
 type Body = (u32, u32, Option<(u32, u32)>);
 
 /// The operations that describe `edit`, authored against `before` and reaching `after`.
-pub(super) fn ops_for(edit: &LocalEdit, before: &Presentation, after: &Presentation) -> Result<Vec<Op>, String> {
+pub fn ops_for(edit: &LocalEdit, before: &Presentation, after: &Presentation) -> Result<Vec<Op>, String> {
     let mut ops = Vec::new();
     slide_ops(edit, before, after, &mut ops)?;
     slide_size_op(edit, before, after, &mut ops)?;
@@ -50,7 +50,7 @@ pub(super) fn ops_for(edit: &LocalEdit, before: &Presentation, after: &Presentat
 
 /// Whether a replica of `before` applying `ops` reaches exactly `after`. The room applies the same
 /// operations through the same adapter, so this is the parity the edit path promises.
-pub(super) fn reproduces(before: &Presentation, ops: &[Op], after: &Presentation) -> bool {
+pub fn reproduces(before: &Presentation, ops: &[Op], after: &Presentation) -> bool {
     if ops.is_empty() {
         return same_document(before, after);
     }

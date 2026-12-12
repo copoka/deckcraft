@@ -64,8 +64,10 @@ pub const TABLE: &[(&str, Class)] = &[
 /// engine (build a deck with commands, export, re-import), and the PPT tests open a file through it.
 pub const DEV_EXCEPTIONS: &[(&str, &str)] = &[("pptx", "engine"), ("ppt", "engine")];
 
-/// Explicit orderings *within* a layer (earlier may be used by later).
-pub const INTRA_LAYER_ORDER: &[&[&str]] = &[];
+/// Explicit orderings *within* a layer (earlier may be used by later). The live-room pump lives
+/// in `ui-egui` and drives the RFC-0020 adapter's client, so the adapter precedes the UI crate
+/// inside L6; the adapter itself still depends on nothing above layer 5.
+pub const INTRA_LAYER_ORDER: &[&[&str]] = &[&["collab-adapter", "ui-egui"]];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
     let (from, to) = (short_name(from), short_name(to));
