@@ -1008,3 +1008,29 @@ This branch carries the app-side increments of the RFC-0020 adapter; the legacy 
 - **PR #2791** is untouched: `ff1e9ac5`, `MERGEABLE`, 0 unresolved.
 - **Next.** The shared `craft-crdt` behind the adapter's `Texts` address, then a re-pin on merged
   `craft-live`/`craft-crdt`.
+
+## 2026-12-12 — #2790 is rebuilt on `720c81d9`; the fork still refuses the push
+
+- **Ready head.** `75d1e9a6` (parent `origin/main 720c81d9`, only `AGENTS.md`, `+7/−7`): the
+  3-dot diff is that one file, tree `c3c0c8f4` equals `git merge-tree --write-tree origin/main
+  75d1e9a6`, and the `craft-agents` block body hashes to `e2fbfb38…` =
+  `standards/app-agents.md` in `craft-contrib` (source `bb36ef2`). No gate is needed: `.md`
+  only, `.github` untouched.
+- **Rules check.** `scripts/craft-rules.sh check deckcraft` reads `origin/main:AGENTS.md`, so it
+  still says `agents=stale(src 5b1a2b19, канон новее: bb36ef2)`; on the branch the block equals
+  the canon and turns green when #2790 lands.
+- **Refused again (fresh).** `git push fork 75d1e9a6:refs/heads/chore/app-agents-bb36ef2
+  --force` with the `copoka` OAuth token → `refusing to allow an OAuth App to create or update
+  workflow .github/workflows/actions.lock without workflow scope`; `POST merge-upstream
+  branch=main` → the same 422; `PATCH git/refs/…` to the ready sha → 404 (objects are not in the
+  fork); the deploy-key SSH push was refused earlier today the same way. The rule is diff-based
+  against the fork default branch `48e22031`, and 11–14 workflow files differ up to
+  `720c81d9`; a `.md`-only PR does not exempt the push.
+- **One step left** (already item 186 in the chair queue): **Sync fork** on `copoka/deckcraft`
+  (`main` `48e22031` → `720c81d9`, server-side, no workflow check); afterwards the push above
+  passes and #2790 turns `MERGEABLE`. Alternative: a token with `workflow` scope. Measurement:
+  `.craft/artifacts/20261212/deckcraft-2790-rebase-bb36ef2-c.md`.
+- **Untouched.** Truth `collab/integration 1555ef43`, #2791 (`ff1e9ac5`, `MERGEABLE`), the other
+  open PRs and `.github`. This section is pushed as `docs/2790-remeasure-20261212`.
+- **Next.** The shared `craft-crdt` behind the adapter's `Texts` address, then a re-pin on merged
+  `craft-live`/`craft-crdt`.
