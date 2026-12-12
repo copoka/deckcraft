@@ -5,8 +5,8 @@
 //! starts from (the opened file, or a later compaction point), that base's version, the accepted
 //! change sets after it and the version they reach, plus the cabinet etag. [`Session::restore`]
 //! rebuilds the room by replaying the journal onto the stored base, so the derived state — the
-//! replicated [`Texts`](crate::texts) sequence and the per-actor undo stacks — is rebuilt exactly
-//! as a live room rebuilds it, not trusted from bytes.
+//! replicated [`TextStore`](crate::texts::TextStore) sequence and the per-actor undo stacks — is
+//! rebuilt exactly as a live room rebuilds it, not trusted from bytes.
 //!
 //! The adapter never touches the file system. A [`CommitSink`] is the host's durable store (the
 //! cabinet, or the desktop "save" path); the room hands it encoded bytes and reads them back. That

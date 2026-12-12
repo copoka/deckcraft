@@ -11,18 +11,18 @@
 //! Two text paths share the seam: a whole-body replacement (`TextSet`, `CellSet`) and
 //! offset-addressed edits — `TextInsert`/`TextDelete`, run formatting (`TextFormat`) and the
 //! table-cell variants (`CellInsert`/`CellDelete`/`CellFormat`). Behind the offset address the
-//! session keeps a replicated character sequence (`crate::texts::Texts`): an offset is resolved
-//! against the characters visible at the author's base, a deletion tombstones the ids it named,
-//! and an insertion is placed before its base successor. A concurrent insertion inside a deleted
-//! or formatted span therefore survives as its own run instead of being swallowed. When a
-//! structural step removed the addressed object, a refused text step carries its typed copy back
-//! to its author (RFC-0020 guarantee 1). Per-actor undo and redo are journal moves that restore the
-//! exact before/after image of the objects a step touched. The structured-command half of the
-//! two-model session is the room's [`LockTable`]: a TTL'd, refreshable scope lock keyed on the
-//! session, which a structural step must hold and which text never takes. Presence is ephemeral
-//! latest-wins state with a [`PresenceFrame`] the relay passes through opaque; the socket and the
-//! host projection live outside this crate. The mature shared `craft-crdt` implementation plugs
-//! into the same `Texts` address (see `docs/collab/adapters.md`).
+//! session keeps a replicated character sequence in the shared `craft_crdt::CrdtText` engine
+//! ([`texts::TextStore`]): an offset is resolved against the characters visible at the author's
+//! base, a deletion tombstones the ids it named, and an insertion is placed before its base
+//! successor. A concurrent insertion inside a deleted or formatted span therefore survives as its
+//! own run instead of being swallowed. A slide's speaker notes are addressed by their own
+//! `TextId` too. When a structural step removed the addressed object, a refused text step carries
+//! its typed copy back to its author (RFC-0020 guarantee 1). Per-actor undo and redo are journal
+//! moves that restore the exact before/after image of the objects a step touched. The
+//! structured-command half of the two-model session is the room's [`LockTable`]: a TTL'd,
+//! refreshable scope lock keyed on the session, which a structural step must hold and which text
+//! never takes. Presence is ephemeral latest-wins state with a [`PresenceFrame`] the relay passes
+//! through opaque; the socket and the host projection live outside this crate.
 //!
 //! A change set is applied to a copy of the presentation and kept only if every operation
 //! succeeds, so a refused set leaves the document and the version untouched. A [`Snapshot`] is the
@@ -35,7 +35,8 @@
 //! `craft_live::Session` and `craft_live::Presence`: a change set crosses the contract as the
 //! opaque body and reaches the same room, while the internal seam stays the compatibility layer
 //! for the calls the contract does not express yet. The pin is the ADR-0016 §3 fork rule
-//! (`copoka/craft-libs`, head `bd573ed6`) until storytold/craft-libs#8139 lands.
+//! (`copoka/craft-libs`): `craft-live` at `bd573ed6`'s content and the shared `craft-crdt` beside
+//! it (`269f4327`, storytold/craft-libs#8201 / #345) until #8139/#8201 land.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]

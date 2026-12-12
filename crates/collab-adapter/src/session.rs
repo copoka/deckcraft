@@ -20,7 +20,7 @@ use crate::locks::{HeldLock, LockError, LockTable};
 use crate::ops::{CellKey, ChangeSet, EffectChange, EffectsValue, FillValue, HistoryMove, Op, Origin, RunFormat};
 use crate::presence::Presence;
 use crate::snapshot::Snapshot;
-use crate::texts::{BodyKey, Draft, Texts, bodies_of, seed_document};
+use crate::texts::{BodyKey, Owner, TextDraft, TextStore, bodies_of, body_text_id, normalize, notes_text_id, offset_position};
 
 /// What the caller learns after a set was accepted. `replayed` means the `id` was already in the
 /// journal and the document was not touched.
@@ -91,9 +91,11 @@ pub struct Session {
     /// not enough to rebase a text offset: the transform needs the operations that arrived after
     /// the author's base, in room order.
     accepted: Vec<u64>,
-    /// The replicated character sequence behind every offset-addressed text step. Seeded from the
-    /// opened document at version 0 and advanced in the same order as the journal.
-    texts: HashMap<BodyKey, Texts>,
+    /// The replicated character sequence behind every offset-addressed text step, and one text per
+    /// addressable body (a shape's own body, a table cell, a slide's notes). Seeded from the
+    /// opened document at version 0 and advanced in the same order as the journal. The engine is
+    /// the shared `craft_crdt::CrdtText`; this session only resolves the offset address.
+    texts: TextStore,
     /// Each actor's own undo and redo stacks, built from the images of the objects its steps
     /// touched. Session-local: a restarted room replays the journal but starts with empty stacks.
     history: Histories,
@@ -130,7 +132,7 @@ impl Session {
         // The body sequence is seeded from the base document, so an offset in the first set
         // resolves against exactly the characters its author saw.
         let base = engine.doc().map_err(|e| Reject::invalid(e.to_string()))?.doc.clone();
-        let texts = seed_document(&base);
+        let texts = TextStore::seed_document(&base);
         Ok(Self {
             engine,
             version: base_version,
@@ -225,7 +227,7 @@ impl Session {
         self.journal.clear();
         self.accepted.clear();
         self.history = Histories::default();
-        self.texts = seed_document(&self.base);
+        self.texts = TextStore::seed_document(&self.base);
         Ok(())
     }
 
@@ -235,6 +237,31 @@ impl Session {
 
     pub fn document_arc(&self) -> Option<Arc<Presentation>> {
         self.engine.doc().ok().map(|state| state.doc.clone())
+    }
+
+    /// Check the replicated store against the model: every shape body, table cell and notes text
+    /// must materialise to exactly the characters the engine holds. This is the parity assertion
+    /// the conformance tests use after concurrent edits and history moves.
+    pub fn verify_texts(&self) -> Result<(), String> {
+        let Some(document) = self.document() else { return Err("no presentation is open".to_string()) };
+        for (key, text) in bodies_of(document) {
+            let id = body_text_id(key);
+            match self.texts.text(&id) {
+                Some(stored) if stored == text => {}
+                Some(stored) => return Err(format!("{id}: store {stored:?} != engine {text:?}")),
+                None => return Err(format!("{id}: the store has no text")),
+            }
+        }
+        for slide in &document.slides {
+            let id = notes_text_id(slide.id.0);
+            let text = slide.notes.text();
+            match self.texts.text(&id) {
+                Some(stored) if stored == text => {}
+                Some(stored) => return Err(format!("{id}: store {stored:?} != engine {text:?}")),
+                None => return Err(format!("{id}: the store has no notes")),
+            }
+        }
+        Ok(())
     }
 
     pub fn version(&self) -> u64 {
@@ -423,7 +450,7 @@ impl Session {
         let authored = order_restores(set.ops.clone());
         let mut journaled: Vec<Op> = Vec::with_capacity(authored.len());
         let mut touched: Vec<Touch> = Vec::new();
-        let mut drafts: HashMap<BodyKey, Draft> = HashMap::new();
+        let mut drafts: HashMap<BodyKey, TextDraft> = HashMap::new();
         let mut created: HashSet<BodyKey> = HashSet::new();
         // Bodies this set replaced itself. A later offset in the same set addresses that new body,
         // not the peer body `replaced_after` would reject it against.
@@ -467,15 +494,16 @@ impl Session {
             let outcome = match op.text_body_key() {
                 Some((shape, cell)) => {
                     let key = (shape, cell);
+                    let text_id = body_text_id(key);
                     match self.ensure_text_target(shape, cell, op.offsets().is_some(), key, base, replaced.contains(&key)) {
                         Ok(()) => {
                             if let std::collections::hash_map::Entry::Vacant(entry) = drafts.entry(key) {
                                 let visible = if created.contains(&key) {
-                                    self.texts.get(&key).map(|texts| texts.visible_at(accepted)).unwrap_or_default()
+                                    self.texts.visible_at(&text_id, accepted)
                                 } else {
-                                    self.texts.get(&key).map(|texts| texts.visible_at(base)).unwrap_or_default()
+                                    self.texts.visible_at(&text_id, base)
                                 };
-                                entry.insert(Draft::from_visible(visible));
+                                entry.insert(TextDraft::from_visible(visible));
                             }
                             match drafts.get_mut(&key) {
                                 Some(draft) => self.apply_text(op, draft, accepted).map(|_effective| {
@@ -518,7 +546,7 @@ impl Session {
     }
 
     /// Restore both the document and the sequence, then apply guarantee 1 to the refused step.
-    fn fail(&mut self, mut reject: Reject, op: &Op, before: &Arc<Presentation>, before_texts: HashMap<BodyKey, Texts>) -> Result<Vec<Touch>, Reject> {
+    fn fail(&mut self, mut reject: Reject, op: &Op, before: &Arc<Presentation>, before_texts: TextStore) -> Result<Vec<Touch>, Reject> {
         if reject.code == RejectCode::Dead
             && let Some(copy) = recoverable_text(op)
         {
@@ -574,24 +602,32 @@ impl Session {
         self.journal.iter().zip(&self.accepted).any(|(set, accepted)| *accepted > base && set.ops.iter().any(|op| op_replaces_body(op, key)))
     }
 
-    /// Seed a sequence for every body a structural step just created, so an offset step in the
-    /// same set can address it.
+    /// Seed a text for every body, cell and notes page a structural step just created, so an
+    /// offset step in the same set can address it.
     fn register_new_bodies(&mut self, accepted: u64) -> Vec<BodyKey> {
-        let found = match self.document() {
-            Some(document) => bodies_of(document),
+        let (found, notes) = match self.document() {
+            Some(document) => (bodies_of(document), document.slides.iter().map(|slide| (slide.id.0, slide.notes.text())).collect::<Vec<_>>()),
             None => return Vec::new(),
         };
         let mut created = Vec::new();
         for (key, text) in found {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.texts.entry(key) {
-                entry.insert(Texts::seed(&text, accepted));
+            let id = body_text_id(key);
+            if !self.texts.contains(&id) {
+                let shape = key.0;
+                self.texts.seed_body(id, &text, accepted, Owner::Shape { slide: shape.slide, shape: shape.shape });
                 created.push(key);
+            }
+        }
+        for (slide, text) in notes {
+            let id = notes_text_id(slide);
+            if !self.texts.contains(&id) {
+                self.texts.seed_body(id, &text, accepted, Owner::Notes { slide });
             }
         }
         created
     }
 
-    fn apply_text(&mut self, op: &Op, draft: &mut Draft, accepted: u64) -> Result<Vec<Op>, Reject> {
+    fn apply_text(&mut self, op: &Op, draft: &mut TextDraft, accepted: u64) -> Result<Vec<Op>, Reject> {
         match op {
             Op::TextInsert { shape, at, text } => {
                 let offset = self.insert_characters(*shape, None, *at, text, draft, accepted)?;
@@ -620,25 +656,21 @@ impl Session {
         cell: Option<CellKey>,
         at: u32,
         text: &str,
-        draft: &mut Draft,
+        draft: &mut TextDraft,
         accepted: u64,
     ) -> Result<u32, Reject> {
         let key = (shape, cell);
-        let count = crate::texts::normalize(text).chars().count();
-        let ids = match self.texts.get_mut(&key) {
-            Some(texts) => texts.alloc(count),
-            None => return Err(Reject::invalid("the text body is unknown")),
-        };
+        let text_id = body_text_id(key);
+        if !self.texts.contains(&text_id) {
+            return Err(Reject::invalid("the text body is unknown"));
+        }
+        let count = normalize(text).chars().count();
+        let ids = self.texts.alloc(count);
         let right = draft.insert(at, &ids);
-        let offset = match self.texts.get(&key) {
-            Some(texts) => texts.visible_offset_before(right),
-            None => return Err(Reject::invalid("the text body is unknown")),
-        };
+        let offset = self.texts.visible_offset_before(&text_id, right);
         self.select_range(shape, cell, offset, offset)?;
         self.call("text.insert", json!({"text": text}))?;
-        if let Some(texts) = self.texts.get_mut(&key) {
-            texts.insert_before(right, &ids, accepted);
-        }
+        self.texts.insert_before(&text_id, right, &ids, text, accepted);
         Ok(offset)
     }
 
@@ -650,18 +682,16 @@ impl Session {
         cell: Option<CellKey>,
         from: u32,
         to: u32,
-        draft: &mut Draft,
+        draft: &mut TextDraft,
         accepted: u64,
     ) -> Result<Vec<Op>, Reject> {
         if to <= from {
             return Err(Reject::invalid("the deleted text was already changed"));
         }
         let key = (shape, cell);
+        let text_id = body_text_id(key);
         let ids = draft.span(from, to);
-        let runs = match self.texts.get(&key) {
-            Some(texts) => texts.visible_runs(&ids),
-            None => return Err(Reject::invalid("the text body is unknown")),
-        };
+        let runs = self.texts.visible_runs(&text_id, &ids);
         if runs.is_empty() {
             return Err(Reject::invalid("the deleted text was already changed"));
         }
@@ -674,9 +704,7 @@ impl Session {
                 None => Op::TextDelete { shape, from: *start, to: *end },
             });
         }
-        if let Some(texts) = self.texts.get_mut(&key) {
-            texts.tombstone(&ids, accepted);
-        }
+        self.texts.tombstone(&text_id, &ids, accepted);
         draft.delete(from, to);
         Ok(effective)
     }
@@ -690,7 +718,7 @@ impl Session {
         from: u32,
         to: u32,
         format: &RunFormat,
-        draft: &Draft,
+        draft: &TextDraft,
     ) -> Result<Vec<Op>, Reject> {
         if to <= from {
             return Err(Reject::invalid("the formatted text was already changed"));
@@ -699,11 +727,9 @@ impl Session {
             return Err(Reject::invalid("the formatting step names no property"));
         }
         let key = (shape, cell);
+        let text_id = body_text_id(key);
         let ids = draft.span(from, to);
-        let runs = match self.texts.get(&key) {
-            Some(texts) => texts.visible_runs(&ids),
-            None => return Err(Reject::invalid("the text body is unknown")),
-        };
+        let runs = self.texts.visible_runs(&text_id, &ids);
         if runs.is_empty() {
             return Err(Reject::invalid("the formatted text was already changed"));
         }
@@ -726,7 +752,7 @@ impl Session {
         shape: ShapeKey,
         cell: Option<CellKey>,
         text: &str,
-        draft: &mut Draft,
+        draft: &mut TextDraft,
         accepted: u64,
     ) -> Result<Vec<Op>, Reject> {
         let (index, id) = self.shape(shape)?;
@@ -737,11 +763,10 @@ impl Session {
         }
         // Read what the engine actually stored: `text.set` normalizes line endings and strips
         // leading tabs into an outline level, so the sequence must follow the body, not the bytes.
-        let key = (shape, cell);
-        let count = self.body(index, id, cell)?.text().chars().count();
-        let texts = self.texts.get_mut(&key).ok_or_else(|| Reject::invalid("the text body is unknown"))?;
-        let ids = texts.alloc(count);
-        texts.replace(&ids, accepted);
+        let stored = self.body(index, id, cell)?.text();
+        let text_id = body_text_id((shape, cell));
+        let owner = Owner::Shape { slide: shape.slide, shape: shape.shape };
+        let ids = self.texts.replace(&text_id, &stored, accepted, owner);
         draft.replace(&ids);
         Ok(vec![match cell {
             Some(cell) => Op::CellSet { shape, cell, text: text.to_string() },
@@ -828,7 +853,12 @@ impl Session {
             Op::Notes { slide, text } => {
                 let index = self.slide_index(*slide)?;
                 self.select_slide(index)?;
-                self.call("slide.notes", json!({"index": index, "text": text}))
+                self.call("slide.notes", json!({"index": index, "text": text}))?;
+                // Read back what the engine kept: `slide.notes` preserves untouched formatting, so
+                // the replicated notes text follows the body, not the typed bytes.
+                let stored = self.document().and_then(|document| document.slides.get(index)).map(|slide| slide.notes.text()).unwrap_or_default();
+                self.texts.replace(&notes_text_id(slide.0), &stored, accepted, Owner::Notes { slide: slide.0 });
+                Ok(())
             }
             // A restore is the exact value an undo or redo puts back; it is applied to the model
             // through the engine's own edit path so group refit and connector routing still run,
@@ -838,14 +868,13 @@ impl Session {
             Op::SlideRestore { .. } | Op::ShapeRestore { .. } => Err(Reject::invalid("a slide or shape restore is applied as a group")),
             Op::BodyRestore { shape, cell, body } => {
                 self.restore_body(*shape, *cell, body.as_deref())?;
-                let key = (*shape, *cell);
+                let text_id = body_text_id((*shape, *cell));
+                let owner = Owner::Shape { slide: shape.slide, shape: shape.shape };
                 match body.as_deref() {
-                    Some(body) => seed_body_text(&mut self.texts, key, &body.text(), accepted),
-                    None => {
-                        if let Some(texts) = self.texts.get_mut(&key) {
-                            texts.replace(&[], accepted);
-                        }
+                    Some(body) => {
+                        self.texts.seed_body(text_id, &body.text(), accepted, owner);
                     }
+                    None => self.texts.clear(&text_id, accepted),
                 }
                 Ok(())
             }
@@ -870,8 +899,8 @@ impl Session {
         let (index, id) = self.shape(shape)?;
         self.select_slide(index)?;
         let body = self.body(index, id, cell)?;
-        let (p0, c0) = crate::texts::offset_position(&body, from);
-        let (p1, c1) = crate::texts::offset_position(&body, to);
+        let (p0, c0) = offset_position(&body, from);
+        let (p1, c1) = offset_position(&body, to);
         let mut args = json!({"id": id.0, "at": [p0, c0]});
         if let Some(cell) = cell {
             args["cell"] = json!([cell.row, cell.col]);
@@ -1220,7 +1249,10 @@ impl Session {
     fn seed_restored_texts(&mut self, op: &Op, accepted: u64) {
         match op {
             Op::SlideRestore { id, value, .. } => match value {
-                Some(slide) => seed_shape_texts(&mut self.texts, *id, &slide.shapes, accepted),
+                Some(slide) => {
+                    seed_shape_texts(&mut self.texts, *id, &slide.shapes, accepted);
+                    self.texts.seed_body(notes_text_id(*id), &slide.notes.text(), accepted, Owner::Notes { slide: *id });
+                }
                 None => self.drop_slide_texts(*id, accepted),
             },
             Op::ShapeRestore { slide, shape, value, .. } => match value {
@@ -1275,20 +1307,14 @@ impl Session {
     /// visible to a base version that predates the restore, so a concurrent offset step is judged
     /// against what its author saw instead of silently landing on a new sequence.
     fn drop_slide_texts(&mut self, slide: u32, accepted: u64) {
-        let keys: Vec<BodyKey> = self.texts.keys().filter(|key| key.0.slide == slide).copied().collect();
-        for key in keys {
-            if let Some(texts) = self.texts.get_mut(&key) {
-                texts.replace(&[], accepted);
-            }
+        for id in self.texts.ids_on_slide(slide) {
+            self.texts.clear(&id, accepted);
         }
     }
 
     fn drop_shape_texts(&mut self, slide: u32, shape: u32, accepted: u64) {
-        let keys: Vec<BodyKey> = self.texts.keys().filter(|key| key.0.slide == slide && key.0.shape == shape).copied().collect();
-        for key in keys {
-            if let Some(texts) = self.texts.get_mut(&key) {
-                texts.replace(&[], accepted);
-            }
+        for id in self.texts.ids_on_shape(slide, shape) {
+            self.texts.clear(&id, accepted);
         }
     }
 
@@ -1860,16 +1886,14 @@ fn capture_step(id: &str, actor: &str, touched: &[Touch], before: &Presentation,
 /// Advance one body's replicated sequence to `text` as a whole-body replacement: everything live
 /// is tombstoned at `accepted` and the new characters are born there, so the characters an older
 /// base saw stay visible to that base instead of disappearing from its coordinate space.
-fn seed_body_text(texts: &mut HashMap<BodyKey, Texts>, key: BodyKey, text: &str, accepted: u64) {
-    let count = crate::texts::normalize(text).chars().count();
-    let texts = texts.entry(key).or_default();
-    let ids = texts.alloc(count);
-    texts.replace(&ids, accepted);
+fn seed_body_text(texts: &mut TextStore, key: BodyKey, text: &str, accepted: u64) {
+    let owner = Owner::Shape { slide: key.0.slide, shape: key.0.shape };
+    texts.seed_body(body_text_id(key), text, accepted, owner);
 }
 
 /// Re-seed every body a restored shape subtree carries: its own body, each table cell and a
 /// group's children. A structural restore is a whole-object replacement for the sequence too.
-fn seed_shape_texts(texts: &mut HashMap<BodyKey, Texts>, slide: u32, shapes: &[deckcraft_model::Shape], accepted: u64) {
+fn seed_shape_texts(texts: &mut TextStore, slide: u32, shapes: &[deckcraft_model::Shape], accepted: u64) {
     for shape in shapes {
         let key = ShapeKey { slide, shape: shape.id.0 };
         match &shape.kind {

@@ -270,6 +270,30 @@ fn concurrent_text_inserts_at_one_caret_both_survive() {
     let text = text_of(server.document().expect("document"), shape);
     assert!(text.contains('A') && text.contains('B'), "both people keep their text: {text:?}");
     assert_eq!(text.chars().count(), 7, "five seeded characters plus two inserts");
+    server.verify_texts().expect("the shared store matches the authoritative engine");
+    replica.verify_texts().expect("the replica's shared store matches its engine");
+}
+
+#[test]
+fn notes_text_is_addressed_through_the_shared_store() {
+    let document = seed();
+    let (slide, _) = first_slide(&document);
+    let mut server = session_from(&document);
+    let mut replica = session_from(&document);
+    let notes = ChangeSet::new("alice:61", 0, "alice", vec![Op::Notes { slide, text: "speaker notes".into() }]);
+    server.submit(Role::Editor.into(), notes.clone()).expect("the notes land");
+    replica.apply_remote(notes).expect("the replica applies them");
+    assert_eq!(notes_of(server.document().expect("document"), slide), "speaker notes");
+    server.verify_texts().expect("the notes text is in the shared store");
+    replica.verify_texts().expect("the replica's notes text matches its engine");
+
+    server.undo(Role::Editor.into(), "alice").expect("the notes are taken back");
+    let undo = server.journal().last().cloned().expect("the undo is journaled");
+    assert_eq!(undo.origin, Origin::Undo);
+    replica.apply_remote(undo).expect("the replica applies the undo");
+    assert_eq!(notes_of(server.document().expect("document"), slide), "", "the slide restore reseeds the notes");
+    server.verify_texts().expect("the restored notes body matches the engine");
+    replica.verify_texts().expect("the replica's restored notes match its engine");
 }
 
 #[test]
@@ -288,6 +312,8 @@ fn a_text_delete_rebases_past_an_earlier_insert() {
 
     assert_eq!(json_of(server.document()), json_of(replica.document()));
     assert_eq!(text_of(server.document().expect("document"), shape), "A", "the old five characters are gone, the new one stays");
+    server.verify_texts().expect("the tombstoned range and the surviving insert match the engine");
+    replica.verify_texts().expect("the replica's store matches its engine");
 }
 
 #[test]
@@ -350,6 +376,8 @@ fn a_batch_of_two_inserts_keeps_its_order_past_a_concurrent_insert() {
 
     assert_eq!(json_of(server.document()), json_of(replica.document()));
     assert_eq!(text_of(server.document().expect("document"), shape), "ABHXello", "bob's two inserts keep their order before alice's");
+    server.verify_texts().expect("the batch and the concurrent insert match the engine");
+    replica.verify_texts().expect("the replica's store matches its engine");
 }
 
 #[test]
@@ -369,6 +397,8 @@ fn an_insert_past_the_end_is_journaled_at_its_effective_offset() {
 
     assert_eq!(json_of(server.document()), json_of(replica.document()));
     assert_eq!(text_of(server.document().expect("document"), shape), "HelloAB", "the earlier caret-5 insert wins the tie");
+    server.verify_texts().expect("the tie matches the engine");
+    replica.verify_texts().expect("the replica's store matches its engine");
 }
 
 #[test]
@@ -493,6 +523,8 @@ fn a_batch_insert_past_the_end_keeps_sequential_offsets() {
 
     assert_eq!(json_of(server.document()), json_of(replica.document()));
     assert_eq!(text_of(server.document().expect("document"), shape), "HelloAB", "the later caret keeps its place after the earlier insert");
+    server.verify_texts().expect("the batch matches the engine");
+    replica.verify_texts().expect("the replica's store matches its engine");
 }
 
 #[test]
@@ -775,6 +807,35 @@ fn undo_reverses_an_actors_text_insert_and_redo_replays_it() {
     assert_eq!(redo_set.origin, Origin::Redo);
     replica.apply_remote(redo_set).expect("the replica applies the redo");
     assert_eq!(json_of(server.document()), json_of(replica.document()));
+    server.verify_texts().expect("the undo and redo restore the exact replicated text");
+    replica.verify_texts().expect("the replica's store matches its engine");
+}
+
+#[test]
+fn concurrent_cell_inserts_and_a_per_actor_undo_keep_the_replica_parity() {
+    let document = seed_table();
+    let shape = table_key(&document);
+    let left = CellKey::new(0, 0);
+    let right = CellKey::new(0, 1);
+    let mut server = session_from(&document);
+    let mut replica = session_from(&document);
+    let alice = ChangeSet::new("alice:62", 0, "alice", vec![Op::CellInsert { shape, cell: left, at: 0, text: "L".into() }]);
+    let bob = ChangeSet::new("bob:62", 0, "bob", vec![Op::CellInsert { shape, cell: right, at: 0, text: "R".into() }]);
+    for set in [alice, bob] {
+        server.submit(Role::Editor.into(), set.clone()).expect("the cell edit lands");
+        replica.apply_remote(set).expect("the replica applies it");
+    }
+    server.verify_texts().expect("both cells are in the shared store");
+    replica.verify_texts().expect("the replica's store matches its engine");
+
+    server.undo(Role::Editor.into(), "alice").expect("alice takes only her cell back");
+    let undo = server.journal().last().cloned().expect("the undo is journaled");
+    replica.apply_remote(undo).expect("the replica applies the undo");
+    assert_eq!(json_of(server.document()), json_of(replica.document()), "the replicas converge after the undo");
+    assert_eq!(cell_text_of(server.document().expect("document"), shape, left), "", "alice's cell is back to empty");
+    assert_eq!(cell_text_of(server.document().expect("document"), shape, right), "R", "bob's cell is untouched");
+    server.verify_texts().expect("the undo restored the exact cell text");
+    replica.verify_texts().expect("the replica's store matches its undo");
 }
 
 #[test]

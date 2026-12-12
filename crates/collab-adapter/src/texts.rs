@@ -1,23 +1,31 @@
-//! The `Texts` contract behind the offset address.
+//! The `Texts` store behind the offset address, built on the shared `craft-crdt` engine.
 //!
-//! The wire still carries whole-body character offsets inside one text body — a shape's own body
-//! or one table cell's — with a paragraph break counting as one character (RFC §4.4). Behind that
-//! address this module keeps a replicated character sequence: every character gets a stable id at
-//! the version it was accepted, a deletion tombstones the ids it names instead of widening a
-//! range, and a whole-body replace tombstones the old sequence before the new one is born. The
-//! offset an author typed against version *V* is resolved against the characters visible at *V*,
-//! so a concurrent insertion inside an explicitly deleted range survives: the delete removes the
-//! characters it named and never the ones that arrived afterwards.
+//! The wire still carries whole-body character offsets inside one text body — a shape's own body,
+//! one table cell's, or a slide's speaker notes — with a paragraph break counting as one character
+//! (RFC §4.4). Behind that address this module keeps a replicated character sequence in the shared
+//! [`craft_crdt::CrdtText`] backend: every character is an [`ElementId`] named causally (the id it
+//! follows), a deletion tombstones the ids it names instead of widening a range, and a whole-body
+//! replace tombstones the old sequence before the new one is born. The offset an author typed
+//! against version *V* is resolved against the characters visible at *V*, so a concurrent insertion
+//! inside an explicitly deleted range survives: the delete removes the characters it named and
+//! never the ones that arrived afterwards.
 //!
-//! This is the application side of the `craft-crdt` `Texts` seam, not a second CRDT: the ordered
-//! journal makes the sequence deterministic, and the ids are only used to keep the author's
-//! coordinates while the engine performs the actual write. The mature shared implementation plugs
-//! into the same address when it lands; the session keeps allocating, tombstoning and resolving
-//! through this type. The characters themselves live in the engine — offsets are counts, so the
-//! sequence needs ids and lifetimes, not a second copy of the text.
+//! The adapter's [`TextStore`] is the projection the session drives: one [`TextId`] per addressable
+//! text (a shape body, a table cell, a slide's notes), an append-only `(accepted version, op)` log
+//! beside the shared engine for versioned visibility, and an id allocator whose counters only
+//! decrease. A new character is therefore always the first child of the anchor immediately before
+//! the caret, which is what lets an offset be placed *before* its base successor without a second
+//! CRDT. [`TextDraft`] is the author's coordinate space for one change set: the ids visible at the
+//! base, then the set's own earlier edits, so a batch keeps its order past a concurrent insert.
+//!
+//! The characters themselves live in the engine — offsets are counts, so the store needs ids and
+//! lifetimes, not a second copy of the text. `craft_crdt::CrdtText::text` is what the store returns
+//! for parity checks; convergence is the shared engine's property, not a local one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use craft_crdt::CrdtText;
+use craft_live::{ElementId, ReplicaId, TextId, TextOp};
 use deckcraft_model::{Presentation, Shape, ShapeKind, TextBody};
 
 use crate::keys::ShapeKey;
@@ -25,6 +33,27 @@ use crate::ops::CellKey;
 
 /// The text body a step writes: a shape's own body (`None`) or one table cell.
 pub type BodyKey = (ShapeKey, Option<CellKey>);
+
+/// What a replicated text belongs to, so a removed slide or shape can tombstone its bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Shape { slide: u32, shape: u32 },
+    Notes { slide: u32 },
+}
+
+/// The stable `TextId` of a shape body or table cell.
+pub fn body_text_id(key: BodyKey) -> TextId {
+    let (shape, cell) = key;
+    match cell {
+        Some(cell) => TextId::new(format!("cell:{}.{}.{}.{}", shape.slide, shape.shape, cell.row, cell.col)),
+        None => TextId::new(format!("shape:{}.{}", shape.slide, shape.shape)),
+    }
+}
+
+/// The stable `TextId` of a slide's speaker notes.
+pub fn notes_text_id(slide: u32) -> TextId {
+    TextId::new(format!("notes:{slide}"))
+}
 
 /// A paragraph/character position as a whole-body character offset. Only the tests need the
 /// inverse of [`offset_position`] today; the host will build the offset when it submits a step.
@@ -66,99 +95,211 @@ pub fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Char {
-    id: u64,
-    born: u64,
-    deleted: Option<u64>,
+/// One addressable text: the shared engine, the versioned op log and the object it belongs to.
+#[derive(Clone, Debug)]
+struct Slot {
+    engine: CrdtText,
+    /// `(accepted version, op)` in merge order. The shared engine merges in any order; the log is
+    /// what answers "the characters visible at version V" for an offset authored against a base.
+    log: Vec<(u64, TextOp)>,
+    owner: Owner,
 }
 
-impl Char {
-    fn visible_at(&self, version: u64) -> bool {
-        self.born <= version && self.deleted.is_none_or(|deleted| deleted > version)
-    }
-
-    fn visible_now(&self) -> bool {
-        self.deleted.is_none()
-    }
-}
-
-/// One body's replicated character sequence and the fast path the session drives.
-#[derive(Clone, Debug, Default)]
-pub struct Texts {
-    chars: Vec<Char>,
+/// Every replicated text of one document, addressed by [`TextId`].
+#[derive(Clone, Debug)]
+pub struct TextStore {
+    texts: HashMap<TextId, Slot>,
+    /// New character counters only decrease, so a fresh id is the first child of its anchor.
     next: u64,
 }
 
-impl Texts {
-    /// A body as it stands at `born`: the session seeds an opened file at version 0 and a body a
-    /// structural step created at the version that created it.
-    pub fn seed(text: &str, born: u64) -> Self {
-        let mut texts = Texts::default();
-        let count = normalize(text).chars().count();
-        let ids = texts.alloc(count);
-        texts.chars = ids.into_iter().map(|id| Char { id, born, deleted: None }).collect();
-        texts
+impl Default for TextStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextStore {
+    pub fn new() -> Self {
+        Self { texts: HashMap::new(), next: u64::MAX }
     }
 
-    /// Reserve the ids for `count` new characters. A caller inserts the same ids it reserved, so
-    /// the draft it resolved the author's offsets against and the committed sequence agree.
-    pub fn alloc(&mut self, count: usize) -> Vec<u64> {
+    /// A store seeded from an opened document: every body and every notes text born at version 0.
+    pub fn seed_document(document: &Presentation) -> Self {
+        let mut store = TextStore::new();
+        for (key, text) in bodies_of(document) {
+            let shape = key.0;
+            store.seed_body(body_text_id(key), &text, 0, Owner::Shape { slide: shape.slide, shape: shape.shape });
+        }
+        for slide in &document.slides {
+            store.seed_body(notes_text_id(slide.id.0), &slide.notes.text(), 0, Owner::Notes { slide: slide.id.0 });
+        }
+        store
+    }
+
+    pub fn contains(&self, id: &TextId) -> bool {
+        self.texts.contains_key(id)
+    }
+
+    /// A text as the shared engine materialises it. `None` for an unknown id.
+    pub fn text(&self, id: &TextId) -> Option<String> {
+        self.texts.get(id).map(|slot| slot.engine.text())
+    }
+
+    #[cfg(test)]
+    pub fn owner(&self, id: &TextId) -> Option<Owner> {
+        self.texts.get(id).map(|slot| slot.owner)
+    }
+
+    /// Reserve the ids for `count` new characters. The counters decrease, so the ids sort before
+    /// every element already in the store; the caller chains them and they land after the anchor.
+    pub fn alloc(&mut self, count: usize) -> Vec<ElementId> {
         let mut ids = Vec::with_capacity(count);
         for _ in 0..count {
-            ids.push(self.next);
-            self.next = self.next.saturating_add(1);
+            ids.push(ElementId { replica: ReplicaId(0), counter: self.next });
+            self.next = self.next.saturating_sub(1);
         }
         ids
     }
 
     /// The ids visible at `version`, in order: the author's coordinate space.
-    pub fn visible_at(&self, version: u64) -> Vec<u64> {
-        self.chars.iter().filter(|c| c.visible_at(version)).map(|c| c.id).collect()
+    pub fn visible_at(&self, id: &TextId, version: u64) -> Vec<ElementId> {
+        let Some(slot) = self.texts.get(id) else { return Vec::new() };
+        let mut engine = CrdtText::new();
+        let mut deleted = HashSet::new();
+        for (accepted, op) in &slot.log {
+            if *accepted > version {
+                continue;
+            }
+            if let TextOp::Delete { id } = op {
+                deleted.insert(*id);
+            }
+            // The ops are generated here (unique ids, no self-parent), so the engine cannot refuse.
+            let _ = engine.apply(op);
+        }
+        ordered_ids(&engine).into_iter().filter(|id| !deleted.contains(id)).collect()
     }
 
-    /// Insert reserved ids immediately before `right` (or at the end when the insertion point is
-    /// past the body). Placing before the base-visible successor keeps two inserts at one caret in
-    /// arrival order and never swallows a concurrent character.
-    pub fn insert_before(&mut self, right: Option<u64>, ids: &[u64], born: u64) {
-        let index = match right {
-            Some(id) => self.chars.iter().position(|c| c.id == id).unwrap_or(self.chars.len()),
-            None => self.chars.len(),
+    /// Insert `text` immediately before `right` (or at the end when the insertion point is past
+    /// the body). The new characters are chained after the visible predecessor of `right`, so a
+    /// concurrent insertion between the anchor and `right` is never swallowed.
+    pub fn insert_before(&mut self, id: &TextId, right: Option<ElementId>, ids: &[ElementId], text: &str, version: u64) {
+        let chars: Vec<char> = normalize(text).chars().collect();
+        if chars.len() != ids.len() {
+            return;
+        }
+        let Some(slot) = self.texts.get_mut(id) else { return };
+        let ordered = ordered_ids(&slot.engine);
+        let anchor = match right {
+            Some(right) => match ordered.iter().position(|element| *element == right) {
+                Some(0) => None,
+                Some(index) => Some(ordered[index - 1]),
+                None => ordered.last().copied(),
+            },
+            None => ordered.last().copied(),
         };
-        let new: Vec<Char> = ids.iter().map(|&id| Char { id, born, deleted: None }).collect();
-        self.chars.splice(index..index, new);
+        let mut after = anchor;
+        for (&id, ch) in ids.iter().zip(chars) {
+            let op = TextOp::Insert { id, after, text: ch };
+            if slot.engine.apply(&op).is_ok() {
+                slot.log.push((version, op));
+            }
+            after = Some(id);
+        }
     }
 
-    /// Tombstone exactly the named characters. A concurrent insertion at a position inside the
-    /// old range is not named, so it survives.
-    pub fn tombstone(&mut self, ids: &[u64], version: u64) {
-        let named: HashSet<u64> = ids.iter().copied().collect();
-        for c in &mut self.chars {
-            if named.contains(&c.id) && c.deleted.is_none() {
-                c.deleted = Some(version);
+    /// Tombstone exactly the named characters. A concurrent insertion at a position inside the old
+    /// range is not named, so it survives.
+    pub fn tombstone(&mut self, id: &TextId, ids: &[ElementId], version: u64) {
+        let Some(slot) = self.texts.get_mut(id) else { return };
+        for element in ids {
+            let op = TextOp::Delete { id: *element };
+            if slot.engine.apply(&op).is_ok() {
+                slot.log.push((version, op));
             }
         }
     }
 
-    /// Replace the whole body: tombstone everything live and append the new sequence.
-    pub fn replace(&mut self, ids: &[u64], version: u64) {
-        for c in &mut self.chars {
-            if c.deleted.is_none() {
-                c.deleted = Some(version);
+    /// Replace the whole body: tombstone everything live and append the new sequence. Returns the
+    /// ids of the new characters so the draft sees the set's own replacement.
+    pub fn replace(&mut self, id: &TextId, text: &str, version: u64, owner: Owner) -> Vec<ElementId> {
+        let Some(slot) = self.texts.get(id) else {
+            return self.seed_body(id.clone(), text, version, owner);
+        };
+        if slot.owner != owner {
+            return Vec::new();
+        }
+        let ordered = ordered_ids(&slot.engine);
+        let deleted = deleted_ids(&slot.engine);
+        let live: Vec<ElementId> = ordered.into_iter().filter(|element| !deleted.contains(element)).collect();
+        let count = normalize(text).chars().count();
+        let ids = self.alloc(count);
+        let mut insertion = Vec::with_capacity(count);
+        if let Some(slot) = self.texts.get_mut(id) {
+            for element in &live {
+                let op = TextOp::Delete { id: *element };
+                if slot.engine.apply(&op).is_ok() {
+                    slot.log.push((version, op));
+                }
+            }
+            let mut after = ordered_ids(&slot.engine).last().copied();
+            for (&element, ch) in ids.iter().zip(normalize(text).chars()) {
+                let op = TextOp::Insert { id: element, after, text: ch };
+                if slot.engine.apply(&op).is_ok() {
+                    slot.log.push((version, op));
+                }
+                after = Some(element);
+                insertion.push(element);
             }
         }
-        self.chars.extend(ids.iter().map(|&id| Char { id, born: version, deleted: None }));
+        insertion
+    }
+
+    /// Seed a text that did not exist (a new body, a restored one, or the opened document) as a
+    /// whole-body insertion at `version`. Returns the new characters' ids.
+    pub fn seed_body(&mut self, id: TextId, text: &str, version: u64, owner: Owner) -> Vec<ElementId> {
+        let existing = self.texts.get(&id).map(|slot| slot.owner);
+        match existing {
+            Some(existing) if existing == owner => return self.replace(&id, text, version, owner),
+            Some(_) => return Vec::new(),
+            None => {}
+        }
+        let count = normalize(text).chars().count();
+        let ids = self.alloc(count);
+        let mut slot = Slot { engine: CrdtText::new(), log: Vec::new(), owner };
+        let mut after = None;
+        for (&element, ch) in ids.iter().zip(normalize(text).chars()) {
+            let op = TextOp::Insert { id: element, after, text: ch };
+            if slot.engine.apply(&op).is_ok() {
+                slot.log.push((version, op));
+            }
+            after = Some(element);
+        }
+        self.texts.insert(id, slot);
+        ids
+    }
+
+    /// Tombstone everything live in a text (a removed shape or slide), leaving the ids visible to a
+    /// base version that predates the removal.
+    pub fn clear(&mut self, id: &TextId, version: u64) {
+        let Some(slot) = self.texts.get(id) else { return };
+        let ordered = ordered_ids(&slot.engine);
+        let deleted = deleted_ids(&slot.engine);
+        let live: Vec<ElementId> = ordered.into_iter().filter(|element| !deleted.contains(element)).collect();
+        self.tombstone(id, &live, version);
     }
 
     /// The engine offset where a range starting at `right` (or the end) sits, counting visible
     /// characters only.
-    pub fn visible_offset_before(&self, right: Option<u64>) -> u32 {
+    pub fn visible_offset_before(&self, id: &TextId, right: Option<ElementId>) -> u32 {
+        let Some(slot) = self.texts.get(id) else { return 0 };
+        let deleted = deleted_ids(&slot.engine);
         let mut offset = 0u32;
-        for c in &self.chars {
-            if Some(c.id) == right {
+        for element in ordered_ids(&slot.engine) {
+            if Some(element) == right {
                 break;
             }
-            if c.visible_now() {
+            if !deleted.contains(&element) {
                 offset = offset.saturating_add(1);
             }
         }
@@ -167,47 +308,121 @@ impl Texts {
 
     /// The visible runs covered by `ids` as `(from, to)` engine offsets. A concurrent insertion
     /// inside the named characters splits the run, so the caller deletes each surviving run.
-    pub fn visible_runs(&self, ids: &[u64]) -> Vec<(u32, u32)> {
-        let named: HashSet<u64> = ids.iter().copied().collect();
-        let mut runs = Vec::new();
+    pub fn visible_runs(&self, id: &TextId, ids: &[ElementId]) -> Vec<(u32, u32)> {
+        let Some(slot) = self.texts.get(id) else { return Vec::new() };
+        let named: HashSet<ElementId> = ids.iter().copied().collect();
+        let deleted = deleted_ids(&slot.engine);
+        let mut positions = Vec::new();
         let mut offset = 0u32;
-        let mut start: Option<u32> = None;
-        for c in &self.chars {
-            if !c.visible_now() {
+        for element in ordered_ids(&slot.engine) {
+            if deleted.contains(&element) {
                 continue;
             }
-            if named.contains(&c.id) {
-                if start.is_none() {
-                    start = Some(offset);
-                }
-            } else if let Some(from) = start.take() {
-                runs.push((from, offset));
+            if named.contains(&element) {
+                positions.push(offset);
             }
             offset = offset.saturating_add(1);
         }
-        if let Some(from) = start {
-            runs.push((from, offset));
+        positions.sort_unstable();
+        positions.dedup();
+        let mut runs = Vec::new();
+        let mut iter = positions.into_iter();
+        if let Some(first) = iter.next() {
+            let (mut start, mut last) = (first, first);
+            for position in iter {
+                if position == last + 1 {
+                    last = position;
+                } else {
+                    runs.push((start, last + 1));
+                    start = position;
+                    last = position;
+                }
+            }
+            runs.push((start, last + 1));
         }
         runs
     }
+
+    /// The texts a removed slide held: every shape/cell body on it and its notes.
+    pub fn ids_on_slide(&self, slide: u32) -> Vec<TextId> {
+        self.texts
+            .iter()
+            .filter(|(_, slot)| match slot.owner {
+                Owner::Shape { slide: s, .. } | Owner::Notes { slide: s } => s == slide,
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The texts a removed shape held: its own body and its table cells (not its notes).
+    pub fn ids_on_shape(&self, slide: u32, shape: u32) -> Vec<TextId> {
+        self.texts
+            .iter()
+            .filter(|(_, slot)| matches!(slot.owner, Owner::Shape { slide: s, shape: sh } if s == slide && sh == shape))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+/// The materialised order of every inserted element, tombstones included. Children sort by
+/// [`ElementId`], the rule the shared reference engine and `craft_crdt::CrdtText` both use; the
+/// store needs the tombstoned ids too, because a late insert may anchor before one of them.
+fn ordered_ids(engine: &CrdtText) -> Vec<ElementId> {
+    let mut children: BTreeMap<Option<ElementId>, Vec<ElementId>> = BTreeMap::new();
+    let mut inserted = HashSet::new();
+    for op in engine.ops() {
+        if let TextOp::Insert { id, after, .. } = op
+            && inserted.insert(*id)
+        {
+            children.entry(*after).or_default().push(*id);
+        }
+    }
+    for ids in children.values_mut() {
+        ids.sort_unstable();
+    }
+    let mut out = Vec::new();
+    walk(None, &children, &mut HashSet::new(), &mut out);
+    out
+}
+
+fn walk(parent: Option<ElementId>, children: &BTreeMap<Option<ElementId>, Vec<ElementId>>, seen: &mut HashSet<ElementId>, out: &mut Vec<ElementId>) {
+    let Some(ids) = children.get(&parent) else { return };
+    for id in ids {
+        if !seen.insert(*id) {
+            continue;
+        }
+        out.push(*id);
+        walk(Some(*id), children, seen, out);
+    }
+}
+
+fn deleted_ids(engine: &CrdtText) -> HashSet<ElementId> {
+    engine
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            TextOp::Delete { id } => Some(*id),
+            TextOp::Insert { .. } => None,
+        })
+        .collect()
 }
 
 /// The author's coordinate space for one set: the ids visible at its base, then the set's own
 /// earlier operations. Offsets are resolved here, so an op is placed against the characters its
 /// author saw, while the engine receives the resulting effective offset at the head.
 #[derive(Clone, Debug, Default)]
-pub struct Draft {
-    seq: Vec<Option<u64>>,
+pub struct TextDraft {
+    seq: Vec<Option<ElementId>>,
 }
 
-impl Draft {
-    pub fn from_visible(ids: Vec<u64>) -> Self {
-        Draft { seq: ids.into_iter().map(Some).collect() }
+impl TextDraft {
+    pub fn from_visible(ids: Vec<ElementId>) -> Self {
+        TextDraft { seq: ids.into_iter().map(Some).collect() }
     }
 
     /// Insert reserved ids at the authored offset and return the base-visible successor they were
     /// placed before (`None` for the end of the body).
-    pub fn insert(&mut self, at: u32, ids: &[u64]) -> Option<u64> {
+    pub fn insert(&mut self, at: u32, ids: &[ElementId]) -> Option<ElementId> {
         let at = at as usize;
         let mut seen = 0usize;
         let mut position = self.seq.len();
@@ -229,7 +444,7 @@ impl Draft {
     }
 
     /// The ids the authored span names in this coordinate space.
-    pub fn span(&self, from: u32, to: u32) -> Vec<u64> {
+    pub fn span(&self, from: u32, to: u32) -> Vec<ElementId> {
         let mut seen = 0usize;
         let mut ids = Vec::new();
         for id in self.seq.iter().flatten() {
@@ -261,13 +476,14 @@ impl Draft {
     }
 
     /// A whole-body replacement resets the coordinate space to the new sequence.
-    pub fn replace(&mut self, ids: &[u64]) {
+    pub fn replace(&mut self, ids: &[ElementId]) {
         self.seq = ids.iter().map(|id| Some(*id)).collect();
     }
 }
 
-/// Every addressable text body in a document: a shape's own body (including a group's children)
-/// and every table cell, keyed the way a step addresses it.
+/// Every addressable shape/cell text body in a document: a shape's own body (including a group's
+/// children) and every table cell, keyed the way a step addresses it. Speaker notes are seeded
+/// separately by [`TextStore::seed_document`], because a step replaces them whole.
 pub fn bodies_of(document: &Presentation) -> Vec<(BodyKey, String)> {
     fn rec(shapes: &[Shape], slide: u32, out: &mut Vec<(BodyKey, String)>) {
         for shape in shapes {
@@ -298,19 +514,23 @@ pub fn bodies_of(document: &Presentation) -> Vec<(BodyKey, String)> {
     out
 }
 
-/// The `Texts` state an opened document starts from: every current body born at version 0.
-pub fn seed_document(document: &Presentation) -> HashMap<BodyKey, Texts> {
-    bodies_of(document).into_iter().map(|(key, text)| (key, Texts::seed(&text, 0))).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use deckcraft_model::{Paragraph, TextBody};
 
-    use super::{Draft, Texts, offset_position, position_offset};
+    use super::{Owner, TextDraft, TextStore, body_text_id, notes_text_id, offset_position, position_offset};
+    use crate::keys::ShapeKey;
 
     fn body(paragraphs: &[&str]) -> TextBody {
         TextBody { paragraphs: paragraphs.iter().map(|p| Paragraph::new(p)).collect(), ..Default::default() }
+    }
+
+    fn owner() -> Owner {
+        Owner::Shape { slide: 1, shape: 2 }
+    }
+
+    fn key() -> (crate::keys::ShapeKey, Option<crate::ops::CellKey>) {
+        (ShapeKey { slide: 1, shape: 2 }, None)
     }
 
     #[test]
@@ -326,61 +546,86 @@ mod tests {
     }
 
     #[test]
-    fn a_seeded_body_is_visible_at_its_birth() {
-        let texts = Texts::seed("Hello", 0);
-        assert_eq!(texts.visible_at(0), vec![0, 1, 2, 3, 4]);
-        assert_eq!(texts.visible_at(0), texts.visible_at(1), "nothing was edited, every version sees the seed");
+    fn a_seeded_body_matches_the_shared_engine() {
+        let mut store = TextStore::new();
+        store.seed_body(body_text_id(key()), "Hello", 0, owner());
+        assert_eq!(store.text(&body_text_id(key())).as_deref(), Some("Hello"));
+        assert_eq!(store.visible_at(&body_text_id(key()), 0).len(), 5);
+        assert_eq!(store.visible_at(&body_text_id(key()), 0), store.visible_at(&body_text_id(key()), 1));
     }
 
     #[test]
     fn an_insert_lands_before_the_base_successor() {
-        let mut texts = Texts::seed("ac", 0);
-        let visible = texts.visible_at(0);
-        let ids = texts.alloc(1);
-        texts.insert_before(visible.get(1).copied(), &ids, 1);
-        assert_eq!(texts.visible_at(1), vec![0, 2, 1], "b sits between the base characters, not after c");
+        let id = body_text_id(key());
+        let mut store = TextStore::new();
+        store.seed_body(id.clone(), "ac", 0, owner());
+        let visible = store.visible_at(&id, 0);
+        let mut draft = TextDraft::from_visible(visible.clone());
+        let ids = store.alloc(1);
+        let right = draft.insert(1, &ids);
+        assert_eq!(right, Some(visible[1]));
+        store.insert_before(&id, right, &ids, "b", 1);
+        assert_eq!(store.text(&id).as_deref(), Some("abc"), "b sits between the two base characters");
     }
 
     #[test]
     fn a_concurrent_insert_inside_a_tombstoned_range_survives() {
-        let mut texts = Texts::seed("abc", 0);
-        let visible = texts.visible_at(0);
-        let x = texts.alloc(1);
-        // A concurrent author typed X between b and c.
-        texts.insert_before(visible.get(2).copied(), &x, 1);
-        // The other author's base-[0, 3) deletion names a, b and c, never the new X.
-        texts.tombstone(&[visible[0], visible[1], visible[2]], 2);
-        assert_eq!(texts.visible_at(2), vec![3], "the named characters are gone, the concurrent insert stays");
+        let id = body_text_id(key());
+        let mut store = TextStore::new();
+        store.seed_body(id.clone(), "abc", 0, owner());
+        let visible = store.visible_at(&id, 0);
+        let x = store.alloc(1);
+        store.insert_before(&id, Some(visible[2]), &x, "x", 1);
+        // The other author's base-[0, 3) deletion names a, b and c, never the new x.
+        store.tombstone(&id, &visible, 2);
+        assert_eq!(store.text(&id).as_deref(), Some("x"), "the named characters are gone, the concurrent insert stays");
+        assert_eq!(store.visible_at(&id, 2), x);
     }
 
     #[test]
     fn a_replace_resets_the_visible_sequence() {
-        let mut texts = Texts::seed("old", 0);
-        let ids = texts.alloc(3);
-        texts.replace(&ids, 1);
-        assert_eq!(texts.visible_at(1), vec![3, 4, 5]);
-        assert_eq!(texts.visible_at(0), vec![0, 1, 2], "the old body is still the version-0 view");
+        let id = body_text_id(key());
+        let mut store = TextStore::new();
+        store.seed_body(id.clone(), "old", 0, owner());
+        let ids = store.replace(&id, "new", 1, owner());
+        assert_eq!(store.text(&id).as_deref(), Some("new"));
+        assert_eq!(store.visible_at(&id, 1), ids, "the new sequence is the version-1 view");
+        assert_eq!(store.visible_at(&id, 0).len(), 3, "the old body is still the version-0 view");
     }
 
     #[test]
     fn a_draft_resolves_the_authors_offsets_after_its_own_edits() {
-        let texts = Texts::seed("Hello", 0);
-        let mut draft = Draft::from_visible(texts.visible_at(0));
-        let ids = [100u64];
-        assert_eq!(draft.insert(0, &ids), Some(0), "A is placed before H");
-        assert_eq!(draft.span(0, 1), vec![100], "the author's first character is the insert");
+        let id = body_text_id(key());
+        let mut store = TextStore::new();
+        store.seed_body(id.clone(), "Hello", 0, owner());
+        let visible = store.visible_at(&id, 0);
+        let mut draft = TextDraft::from_visible(visible.clone());
+        let ids = store.alloc(1);
+        assert_eq!(draft.insert(0, &ids), Some(visible[0]), "a new character is placed before H");
+        assert_eq!(draft.span(0, 1), ids, "the author's first character is the insert");
         draft.delete(0, 1);
-        assert_eq!(draft.span(0, 1), vec![0], "after the delete the next offset names H again");
+        assert_eq!(draft.span(0, 1).len(), 1, "after the delete the next offset names H again");
     }
 
     #[test]
     fn a_draft_paste_keeps_order_and_one_anchor() {
-        let texts = Texts::seed("abc", 0);
-        let mut draft = Draft::from_visible(texts.visible_at(0));
-        let ids: Vec<u64> = (10..20).collect();
-        let right = draft.insert(1, &ids);
-        assert_eq!(right, Some(1), "the anchor is the character the paste lands before");
-        assert_eq!(draft.span(0, 4), vec![0, 10, 11, 12], "the pasted ids stay in order after the authored character");
+        let id = body_text_id(key());
+        let mut store = TextStore::new();
+        store.seed_body(id.clone(), "abc", 0, owner());
+        let visible = store.visible_at(&id, 0);
+        let mut draft = TextDraft::from_visible(visible.clone());
+        let ids = store.alloc(10);
+        assert_eq!(draft.insert(1, &ids), Some(visible[1]), "the paste lands before the base successor");
         assert_eq!(draft.span(1, 11), ids, "one splice keeps the whole paste in insertion order");
+    }
+
+    #[test]
+    fn notes_have_their_own_text_id() {
+        let mut store = TextStore::new();
+        store.seed_body(notes_text_id(7), "speaker notes", 0, Owner::Notes { slide: 7 });
+        assert_eq!(store.text(&notes_text_id(7)).as_deref(), Some("speaker notes"));
+        assert_eq!(store.owner(&notes_text_id(7)), Some(Owner::Notes { slide: 7 }));
+        assert_eq!(store.owner(&body_text_id(key())), None);
+        assert_eq!(store.ids_on_slide(7), vec![notes_text_id(7)]);
     }
 }
