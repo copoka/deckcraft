@@ -126,43 +126,35 @@ impl App {
             // reopens it on the next pass.
             if uid.is_none() || self.live.as_ref().is_some_and(|live| Some(live.uid()) != uid) {
                 self.live = None;
+                self.app.capture_local_edits = false;
+                self.app.local_edits.clear();
             }
             if self.live.is_none()
                 && let Some(uid) = uid
             {
                 match collab::live::Live::open(&session, uid) {
-                    Ok(live) => self.live = Some(live),
+                    Ok(live) => {
+                        self.live = Some(live);
+                        // The live room is the document's editor from here: every command the UI
+                        // runs is captured and travels the socket.
+                        self.app.capture_local_edits = true;
+                        self.app.local_edits.clear();
+                    }
                     Err(error) => {
                         log::warn!("collab: could not open the live room: {error}");
                         self.app.set_status(format!("Collaboration: {error}"));
                     }
                 }
             }
-            // The in-process room still captures the local document edits while the pane is up;
-            // its link state is the real transport's, so the pane never reports a guess.
-            if uid.is_some() && self.app.ui.pane.as_deref() == Some(PANE) && self.room.is_none() {
-                match collab::Room::open(&mut self.app, "me", "Me") {
-                    Ok(room) => self.room = Some(room),
-                    Err(error) => {
-                        log::warn!("collab: could not open the edit room: {error}");
-                        self.app.ui.pane = None;
-                    }
-                }
-            }
-            if let Some(room) = self.room.as_mut() {
-                room.observe(&mut self.app);
-            }
-            if let Some(live) = self.live.as_mut()
-                && let Some(state) = collab::live::state_of(&self.app)
-            {
+            // With a live room the socket owns the document, the locks and the presence; the
+            // in-process room would take the same captured edits, so it stays closed.
+            self.room = None;
+            if let Some(live) = self.live.as_mut() {
                 let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
-                let step = live.tick(elapsed, state);
+                let step = live.tick(&mut self.app, elapsed);
                 if let Some(status) = step.status.as_ref() {
                     let link = collab::live::link_state(status);
                     self.app.set_collab_link(link);
-                    if let Some(room) = self.room.as_mut() {
-                        room.set_link_status(status);
-                    }
                     // The pump polls rather than waits for a push: keep the cadence alive while a
                     // shared document is open. A single-user app still sleeps between frames.
                     ctx.request_repaint_after(collab::live::ROOM_INTERVAL);
@@ -170,6 +162,15 @@ impl App {
                         Some(Ok(room)) => self.app.presence = collab::live::view(&session, &room, link),
                         Some(Err(reason)) => self.app.set_status(format!("Collaboration: {reason}")),
                         None => {}
+                    }
+                    // A fatal answer closes the room: the document goes back to single-user and
+                    // stops capturing, rather than queueing edits nobody will send.
+                    if matches!(status, deckcraft_collab_adapter::Status::Closed)
+                        || matches!(status, deckcraft_collab_adapter::Status::Error { retryable: false, .. })
+                    {
+                        self.live = None;
+                        self.app.capture_local_edits = false;
+                        self.app.local_edits.clear();
                     }
                 }
             }

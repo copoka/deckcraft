@@ -10,12 +10,24 @@
 //! Nothing here changes the wire or the adapter's envelope: the feed is the adapter's existing
 //! `Client`, and the presence kinds are the ones the in-process room already projects. A
 //! single-user app has no session, no pump, and its participants pane stays exactly as it was.
+//!
+//! The document travels the same socket as the presence. The feed keeps a replica of the room —
+//! the [`CollabSession`] the welcome snapshot builds — and every accepted set reaches it. A local
+//! command is captured exactly as the in-process room captures it (`super::capture`), proved
+//! against a replica of its own document, and submitted: a command-class set goes at once, a
+//! structural one after the room grants the scopes it touches. A refusal — a stale base, a held
+//! lock, an operation the adapter cannot carry — puts the replica's document back into the
+//! engine, so nothing is shared half-way and nothing local survives silently.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
-use deckcraft_collab_adapter::{Client, ClientEvent, Endpoint, Link, LinkEvent, PresenceFrame, PresenceKind, Role, Status, Token};
+use deckcraft_collab_adapter::{
+    ChangeSet, Client, ClientEvent, Endpoint, Link, LinkEvent, Op, PresenceFrame, PresenceKind, Role, Scope, Session as CollabSession, Status, Token,
+};
 use deckcraft_engine::{DocState, Target};
+use deckcraft_model::Presentation;
 use deckcraft_ui_egui::SlideApp;
 use deckcraft_ui_egui::collab::HostSession;
 use deckcraft_ui_egui::presence::{LinkState, Participant, ParticipantRole, PresenceView};
@@ -80,6 +92,34 @@ pub trait RoomFeed {
 
     /// Everybody's latest presence, the local participant excluded.
     fn read_room(&self) -> Result<RoomSnapshot, String>;
+
+    /// The room's document as the replica holds it, when this feed carries one.
+    fn document(&self) -> Option<Arc<Presentation>> {
+        None
+    }
+
+    /// The replica's document when it moved since the last call, so the caller adopts it. A
+    /// refusal moves it too: the caller puts the room's document back over the refused edit.
+    fn take_changed(&mut self) -> Option<Arc<Presentation>> {
+        None
+    }
+
+    /// Whether nothing of this side's own is waiting for the room. A caller submits an edit only
+    /// while this is true, so two sets are not in flight over one document.
+    fn idle(&self) -> bool {
+        true
+    }
+
+    /// Submit one local edit's operations: a command-class set at once, a structural one after
+    /// the room grants the scopes it touches.
+    fn submit(&mut self, _ops: Vec<Op>) -> Result<(), String> {
+        Err("this feed carries no document".into())
+    }
+
+    /// The room's refusal of the last set, once, so the caller can say why it rolled back.
+    fn take_refusal(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// What one tick did.
@@ -92,6 +132,10 @@ pub struct Step {
     pub room: Option<Result<RoomSnapshot, String>>,
     /// The transport's state after the tick; the app maps it to `LinkState`.
     pub status: Option<Status>,
+    /// The replica moved and the application adopted its document.
+    pub adopted: bool,
+    /// A local edit was not shared and the room's document was put back over it.
+    pub restored: bool,
 }
 
 /// The live room of one open document: a joined session, its read cadence and the last state it
@@ -143,6 +187,23 @@ impl RoomPump {
         step.status = Some(self.feed.status());
         step
     }
+
+    /// The feed, for the document half: the replica, the refusal and the submit path.
+    pub fn feed(&self) -> &dyn RoomFeed {
+        &*self.feed
+    }
+
+    /// The feed, mutable, for the document half.
+    pub fn feed_mut(&mut self) -> &mut dyn RoomFeed {
+        &mut *self.feed
+    }
+}
+
+/// A structural set waiting for the room's scope locks. The operations, not the set, are kept: the
+/// set is built when the last lock is granted, so its base is the head at the moment it travels.
+struct Outgoing {
+    ops: Vec<Op>,
+    need: BTreeSet<Scope>,
 }
 
 /// The socket half of the feed: the adapter's client and the link it writes to.
@@ -156,6 +217,21 @@ pub struct ClientFeed {
     at: u64,
     started: bool,
     version: u64,
+    /// The room's document: rebuilt from the welcome snapshot and advanced by every accepted set.
+    /// The application adopts it, so the two sides share one document and one version.
+    replica: Option<CollabSession>,
+    /// The version the replica holds.
+    applied: u64,
+    /// Structural sets waiting for their scope locks, oldest first.
+    outbox: VecDeque<Outgoing>,
+    /// Sets the room has not answered yet, oldest first, with the scopes each of them acquired.
+    inflight: VecDeque<(ChangeSet, Vec<Scope>)>,
+    /// The suffix that makes each set this feed builds unique in the room.
+    seq: u64,
+    /// The replica moved since the caller last adopted it.
+    changed: bool,
+    /// Why the room refused the last set, until the caller shows it.
+    refused: Option<String>,
 }
 
 impl ClientFeed {
@@ -173,6 +249,13 @@ impl ClientFeed {
             at: 0,
             started: false,
             version: 0,
+            replica: None,
+            applied: 0,
+            outbox: VecDeque::new(),
+            inflight: VecDeque::new(),
+            seq: 0,
+            changed: false,
+            refused: None,
         }
     }
 
@@ -180,18 +263,158 @@ impl ClientFeed {
         self.link.send(bytes).map_err(|error| error.to_string())
     }
 
-    /// Fold the client's events into the driver's own identity and version.
+    /// The version the replica holds, for the tests that check an accepted set.
+    #[cfg(test)]
+    fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// The base a set this side builds is authored against: the replica's head plus the sets this
+    /// side already queued behind it. A peer's set landing in between makes the base stale and the
+    /// room refuses it, which rolls the document back rather than sharing a step over moved bytes.
+    fn base(&self) -> u64 {
+        self.applied.saturating_add(self.inflight.len() as u64)
+    }
+
+    /// Build one set from `ops` and hand it to the client. A socket that is not live queues it and
+    /// the reconnect resends it; a closed session is a refusal the caller shows.
+    fn submit_set(&mut self, ops: Vec<Op>) -> Result<(), String> {
+        let scopes: Vec<Scope> = ops.iter().filter(|op| op.class().is_structural()).map(Op::scope).collect();
+        self.seq = self.seq.saturating_add(1);
+        let set = ChangeSet::new(format!("{}:{}", self.actor, self.seq), self.base(), self.actor.clone(), ops);
+        match self.client.submit(set.clone()) {
+            Ok(sent) => {
+                self.inflight.push_back((set, scopes));
+                match sent {
+                    Some(bytes) => self.send(bytes),
+                    None => Ok(()),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Queue a structural set until the room grants every scope it touches. A command-class set has
+    /// no scope and goes at once.
+    fn queue(&mut self, ops: Vec<Op>) -> Result<(), String> {
+        let need: BTreeSet<Scope> = ops.iter().filter(|op| op.class().is_structural()).map(Op::scope).collect();
+        if need.is_empty() {
+            return self.submit_set(ops);
+        }
+        self.outbox.push_back(Outgoing { ops, need: need.clone() });
+        for scope in need {
+            match self.client.lock(scope) {
+                Ok(Some(bytes)) => self.send(bytes)?,
+                Ok(None) => {}
+                Err(error) => {
+                    self.outbox.pop_back();
+                    return Err(error.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The room's answer to a lock request. A grant completes the oldest set waiting on that scope
+    /// and sends it; a holder refuses the edit, and everything queued behind it was proved against
+    /// the same document, so it goes too.
+    fn locked(&mut self, scope: Scope, holder: Option<String>) {
+        let Some(index) = self.outbox.iter().position(|outgoing| outgoing.need.contains(&scope)) else { return };
+        match holder {
+            None => {
+                let outgoing = &mut self.outbox[index];
+                outgoing.need.remove(&scope);
+                if outgoing.need.is_empty() {
+                    let Some(outgoing) = self.outbox.remove(index) else { return };
+                    if let Err(reason) = self.submit_set(outgoing.ops) {
+                        self.refused = Some(reason);
+                        self.changed = true;
+                    }
+                }
+            }
+            Some(holder) => {
+                self.outbox.clear();
+                self.refused = Some(format!("{holder} holds the lock on this part of the document"));
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Release the scopes one answered set acquired. An unlock for a scope the room no longer holds
+    /// releases nothing, so a failed send is not reported.
+    fn release(&mut self, scopes: &[Scope]) {
+        for scope in scopes {
+            if let Ok(bytes) = self.client.unlock(scope.clone()) {
+                let _ = self.send(bytes);
+            }
+        }
+    }
+
+    /// Apply the room's answer to this side's own set. The application already holds the edited
+    /// document, so a success only advances the replica; a failure rolls back.
+    fn accept_own(&mut self, set: ChangeSet, scopes: &[Scope]) {
+        self.release(scopes);
+        let Some(replica) = self.replica.as_mut() else { return };
+        match replica.apply_remote(set) {
+            Ok(applied) => self.applied = applied.version,
+            Err(reject) => {
+                self.refused = Some(reject.message);
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Apply a peer's accepted set to the replica: its document is the room's, so the caller
+    /// adopts it.
+    fn accept_remote(&mut self, set: ChangeSet) {
+        let Some(replica) = self.replica.as_mut() else { return };
+        match replica.apply_remote(set) {
+            Ok(applied) => {
+                self.applied = applied.version;
+                self.changed = true;
+            }
+            Err(reject) => self.refused = Some(reject.message),
+        }
+    }
+
+    /// Fold the client's events into the driver's own identity, version and document.
     fn drain_events(&mut self) {
         for event in self.client.take_events() {
             match event {
                 ClientEvent::Ready { actor, role, version, .. } => {
                     self.actor = actor;
                     self.role = panel_role(role);
-                    self.version = version;
-                }
-                ClientEvent::Welcome { version, .. } | ClientEvent::Applied { version, .. } | ClientEvent::Apply { version, .. } => {
                     self.version = version.max(self.version);
                 }
+                ClientEvent::Welcome { version, snapshot } => {
+                    match CollabSession::restore(snapshot) {
+                        Ok(replica) => {
+                            self.applied = replica.version();
+                            self.replica = Some(replica);
+                            self.changed = true;
+                        }
+                        Err(reject) => self.refused = Some(reject.message),
+                    }
+                    self.version = version.max(self.version);
+                }
+                ClientEvent::Apply { version, set } => {
+                    self.version = version.max(self.version);
+                    self.accept_remote(set);
+                }
+                ClientEvent::Applied { version, .. } => {
+                    self.version = version.max(self.version);
+                    if let Some((set, scopes)) = self.inflight.pop_front() {
+                        self.accept_own(set, &scopes);
+                    }
+                }
+                ClientEvent::Rejected { reject } => {
+                    if let Some((_, scopes)) = self.inflight.pop_front() {
+                        self.release(&scopes);
+                    }
+                    self.refused = Some(reject.message);
+                    self.changed = true;
+                }
+                ClientEvent::Locked { scope, holder, .. } => self.locked(scope, holder),
                 _ => {}
             }
         }
@@ -272,6 +495,32 @@ impl RoomFeed for ClientFeed {
         }
         Ok(RoomSnapshot { me: self.local(), peers: peers.into_values().collect(), version: self.version })
     }
+
+    fn document(&self) -> Option<Arc<Presentation>> {
+        self.replica.as_ref().and_then(CollabSession::document_arc)
+    }
+
+    fn take_changed(&mut self) -> Option<Arc<Presentation>> {
+        if !std::mem::take(&mut self.changed) {
+            return None;
+        }
+        self.document()
+    }
+
+    fn idle(&self) -> bool {
+        self.outbox.is_empty() && self.inflight.is_empty()
+    }
+
+    fn submit(&mut self, ops: Vec<Op>) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.queue(ops)
+    }
+
+    fn take_refusal(&mut self) -> Option<String> {
+        self.refused.take()
+    }
 }
 
 /// A live room opened from the host bridge's session: the session, its pump and the document it
@@ -295,10 +544,93 @@ impl Live {
         self.uid
     }
 
-    /// Advance the room by `elapsed` and announce `state` when it changed.
-    pub fn tick(&mut self, elapsed: Duration, state: State) -> Step {
-        self.pump.tick(elapsed, state)
+    /// A room over a feed the caller already holds, for the tests that need no socket.
+    #[cfg(test)]
+    fn with(uid: u64, feed: Box<dyn RoomFeed>) -> Self {
+        Self { uid, pump: RoomPump::new(feed) }
     }
+
+    /// Advance the room by `elapsed`: submit the document commands the application captured,
+    /// announce `state` when it changed, and put the room's document back when the replica moved.
+    pub fn tick(&mut self, app: &mut SlideApp, elapsed: Duration) -> Step {
+        let mut step = Step::default();
+        // Only a replica means the welcome snapshot arrived; before it there is nothing to prove a
+        // local edit against. And only an idle feed means no set of this side is unanswered: one
+        // set travels at a time, so the room's answers stay in the order the edits were made.
+        if self.pump.feed().document().is_some()
+            && self.pump.feed().idle()
+            && let Err(reason) = share_local(app, self.pump.feed_mut())
+        {
+            // The edit cannot be shared: put the room's document back now rather than at the
+            // next frame, so the user sees the refusal with the document it applies to.
+            app.local_edits.clear();
+            if let Some(document) = self.pump.feed().document() {
+                super::adopt_document(app, &document);
+            }
+            app.set_status(format!("Not shared: {reason}. The document was restored."));
+            step.status = Some(self.pump.feed().status());
+            step.restored = true;
+            return step;
+        }
+        let Some(state) = state_of(app) else { return step };
+        step = self.pump.tick(elapsed, state);
+        let document = self.pump.feed_mut().take_changed();
+        if let Some(document) = document {
+            // The room's document is the document: a peer's accepted set, a welcome snapshot or a
+            // refused set replaces whatever this side had typed on the older one.
+            super::adopt_document(app, &document);
+            if !app.local_edits.is_empty() {
+                app.local_edits.clear();
+                app.set_status("Not shared: the document changed under this edit; it was restored.");
+            }
+            step.adopted = true;
+        }
+        if let Some(reason) = self.pump.feed_mut().take_refusal() {
+            app.set_status(format!("Not shared: {reason}. The document was restored."));
+            step.restored = true;
+        }
+        step
+    }
+}
+
+/// Turn the commands the application captured into change sets and submit them, in order. Every set
+/// is proved against a replica of the document it was authored on, exactly as the in-process room
+/// proves it; a command the vocabulary cannot carry is an error and the caller restores.
+///
+/// One set is in flight at a time. Once `feed` stops being idle, the edits after it are put back in
+/// the application's queue, so the next round trip authors the next set against the document this
+/// one produces.
+fn share_local(app: &mut SlideApp, feed: &mut dyn RoomFeed) -> Result<(), String> {
+    let mut edits = app.take_local_edits();
+    let mut index = 0;
+    while index < edits.len() {
+        let edit = &edits[index];
+        // The document right after this command is the one the next command started from; the
+        // engine's current document only answers for the last command in the queue.
+        let after = edits.get(index + 1).map(|next| next.before.clone()).or_else(|| app.session.active().map(|d| d.doc.clone()));
+        let Some(after) = after else { return Ok(()) };
+        let ops = super::capture::ops_for(edit, &edit.before, &after)?;
+        if ops.is_empty() {
+            // No operation describes the change. If the document actually moved, the edit is
+            // refused; a command that only settled a selection leaves it equal and needs no set.
+            if !super::capture::reproduces(&edit.before, &[], &after) {
+                return Err(format!("`{}` changes content the adapter cannot send yet", edit.command));
+            }
+            index += 1;
+            continue;
+        }
+        if !super::capture::reproduces(&edit.before, &ops, &after) {
+            return Err(format!("`{}` changes content the adapter cannot send yet", edit.command));
+        }
+        feed.submit(ops)?;
+        index += 1;
+        if !feed.idle() {
+            // The set is queued or travelling: the rest waits, in this order, for its answer.
+            app.local_edits.extend(edits.drain(index..));
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// The host bridge's session from the desktop environment. The cabinet's desktop wrapper passes
@@ -640,5 +972,197 @@ mod tests {
         assert!(matches!(step.status, Some(Status::Error { retryable: true, .. })), "the publish failure is the link state");
         assert!(matches!(step.room, Some(Err(_))), "the reason reaches the pane");
         assert!(!step.published, "a refused publish is not remembered as announced");
+    }
+
+    /// Speaker notes in a serialised document, for comparing two replicas of the same room.
+    fn notes_text(document: &Value) -> String {
+        let body = &document["slides"][0]["notes"];
+        body["paragraphs"]
+            .as_array()
+            .map(|paragraphs| {
+                paragraphs
+                    .iter()
+                    .map(|p| p["runs"].as_array().map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect::<String>()).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_local_notes_edit_reaches_the_other_replica() {
+        let hub = MockHub::new();
+        let mut bo = feed(&hub, "bo-token", "bo@example.com", "Bo");
+        bo.drive(0).expect("bo connects");
+        let mut ada = feed(&hub, "ada-token", "ada@example.com", "Ada");
+        ada.drive(0).expect("ada connects");
+        assert!(ada.document().is_some(), "the welcome snapshot builds the replica");
+        assert!(bo.document().is_some());
+
+        let slide = ada.document().expect("the replica's document").slides[0].id.0;
+        ada.submit(vec![Op::Notes { slide: deckcraft_collab_adapter::SlideKey(slide), text: "Agenda".into() }]).expect("the edit is queued");
+        ada.drive(0).expect("ada drains her answer");
+        assert_eq!(ada.applied(), 1, "one command-class set, one accepted version");
+        assert!(ada.idle(), "the answer settled the queue");
+
+        bo.drive(0).expect("bo drains the fan-out");
+        let document = bo.take_changed().expect("the room's set reached bo's replica");
+        assert_eq!(notes_text(&json!(&*document)), "Agenda");
+        assert_eq!(bo.applied(), 1);
+        assert!(bo.take_changed().is_none(), "an unchanged replica is not re-adopted");
+    }
+
+    #[test]
+    fn a_structural_edit_lands_after_the_room_grants_its_scope() {
+        let hub = MockHub::new();
+        let mut bo = feed(&hub, "bo-token", "bo@example.com", "Bo");
+        bo.drive(0).expect("bo connects");
+        let mut ada = feed(&hub, "ada-token", "ada@example.com", "Ada");
+        ada.drive(0).expect("ada connects");
+
+        ada.submit(vec![Op::SlideInsert { layout: "blank".into(), at: 1 }]).expect("the edit is queued");
+        assert!(!ada.idle(), "a structural set waits for its lock, not the answer alone");
+        ada.drive(0).expect("the lock is granted and the set travels");
+        ada.drive(0).expect("ada drains the answer");
+        assert_eq!(ada.applied(), 1, "the structural set landed");
+
+        bo.drive(0).expect("bo drains the fan-out");
+        let document = bo.take_changed().expect("the slide reached bo's replica");
+        assert_eq!(document.slides.len(), 2);
+        assert_eq!(bo.applied(), 1);
+    }
+
+    #[test]
+    fn a_held_scope_refuses_the_structural_edit_and_keeps_the_document() {
+        let hub = MockHub::new();
+        let mut bo = feed(&hub, "bo-token", "bo@example.com", "Bo");
+        bo.drive(0).expect("bo connects");
+        let mut ada = feed(&hub, "ada-token", "ada@example.com", "Ada");
+        ada.drive(0).expect("ada connects");
+
+        // Bo keeps the presentation scope: his next structural step is the only one that lands.
+        let bytes = bo.client.lock(Scope::presentation()).expect("the lock is queued").expect("the socket is live");
+        bo.send(bytes).expect("the lock travels");
+        bo.drive(0).expect("bo drains the grant");
+        assert_eq!(bo.client.held().len(), 1, "bo holds the scope");
+
+        ada.submit(vec![Op::SlideInsert { layout: "blank".into(), at: 1 }]).expect("the edit is queued");
+        ada.drive(0).expect("ada drains the lock answer");
+        let reason = ada.take_refusal().expect("the held scope refuses the edit");
+        assert!(reason.contains("holds the lock"), "the reason names the lock: {reason}");
+        assert_eq!(ada.applied(), 0, "nothing landed");
+        assert!(ada.idle(), "the refused set left no queue behind");
+        // The rollback marker is set: the caller puts the replacement document back.
+        assert!(ada.take_changed().is_some(), "the refusal asks for an adoption");
+    }
+
+    /// A feed the capture path can submit to without a socket.
+    struct Recorder {
+        submitted: Vec<Vec<Op>>,
+        document: Option<Arc<Presentation>>,
+        busy: bool,
+    }
+
+    impl Recorder {
+        fn new(document: Arc<Presentation>) -> Self {
+            Self { submitted: Vec::new(), document: Some(document), busy: false }
+        }
+    }
+
+    impl RoomFeed for Recorder {
+        fn local(&self) -> RoomRow {
+            RoomRow {
+                actor: "ada@example.com".into(),
+                name: "Ada".into(),
+                role: ParticipantRole::Editor,
+                slide: None,
+                shapes: Vec::new(),
+                cursor: None,
+            }
+        }
+        fn status(&self) -> Status {
+            Status::Synced
+        }
+        fn drive(&mut self, _elapsed_ms: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn publish(&mut self, _state: &State) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_room(&self) -> Result<RoomSnapshot, String> {
+            Ok(RoomSnapshot { me: self.local(), peers: Vec::new(), version: 0 })
+        }
+        fn document(&self) -> Option<Arc<Presentation>> {
+            self.document.clone()
+        }
+        fn idle(&self) -> bool {
+            !self.busy
+        }
+        fn submit(&mut self, ops: Vec<Op>) -> Result<(), String> {
+            self.submitted.push(ops);
+            self.busy = true;
+            Ok(())
+        }
+    }
+
+    /// The production window on a bare context, as the in-process room's tests build it.
+    fn test_app(ctx: &egui::Context) -> SlideApp {
+        use deckcraft_ui_egui::Platform;
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "deckcraft", name: "DeckCraft", version: "test" })
+            .files(Arc::new(craft::host::ScriptedFiles::new()))
+            .build();
+        let platform = Platform {
+            install: craft::ui::runtime::InstallSpec::new(Default::default(), Arc::new(craft::window::system::SystemWindows))
+                .app_id("deckcraft")
+                .clipboard(craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::MemoryClipboard::default())),
+            host,
+            settings: craft::settings::Location::Memory,
+            intake: None,
+            audio_out: None,
+            control: None,
+            frame: craft::window::policy::Frame::Native,
+            at_exit: None,
+        };
+        let mut app = SlideApp::new(ctx, platform).expect("test window");
+        app.session = deckcraft_engine::Session::with_new();
+        app.capture_local_edits = true;
+        app
+    }
+
+    #[test]
+    fn a_captured_command_is_one_set_and_the_rest_waits_for_its_answer() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.run("slide.notes", json!({"index": 0, "text": "Agenda"})).expect("the notes command runs");
+        app.run("slide.notes", json!({"index": 0, "text": "Agenda\nTwo"})).expect("the second command runs");
+        let document = app.session.active().expect("a document").doc.clone();
+        let mut feed = Recorder::new(document);
+        share_local(&mut app, &mut feed).expect("the captured edit is shared");
+
+        assert_eq!(feed.submitted.len(), 1, "one set travels at a time");
+        assert!(matches!(feed.submitted[0].as_slice(), [Op::Notes { text, .. }] if text == "Agenda"));
+        assert_eq!(app.local_edits.len(), 1, "the second command waits for the answer");
+    }
+
+    #[test]
+    fn an_edit_the_adapter_cannot_carry_is_refused_and_the_room_document_comes_back() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        // The shape is already shared: the refusal this test checks belongs to the effects edit.
+        app.capture_local_edits = false;
+        let inserted = app.run("shape.insert", json!({"preset": "rect", "rect": [80.0, 80.0, 200.0, 120.0], "text": "Hello"})).expect("a shape");
+        app.capture_local_edits = true;
+        let shared = app.session.active().expect("a document").doc.clone();
+        let shape = inserted.get("id").and_then(Value::as_u64).expect("the new shape's id");
+        app.session.execute("edit.select", &json!({"ids": [shape]})).expect("the shape is selected");
+        app.run("shape.effects", json!({"reflection": "full"})).expect("the reflection runs");
+
+        let mut live = Live::with(1, Box::new(Recorder::new(shared.clone())));
+        let step = live.tick(&mut app, Duration::ZERO);
+        assert!(step.restored, "the edit is refused");
+        assert!(matches!(step.status, Some(Status::Synced)), "the transport state is unchanged");
+        assert_eq!(json!(&*app.session.active().expect("a document").doc), json!(&*shared), "the room's document is back");
+        let status = app.status.as_ref().expect("a status note").0.clone();
+        assert!(status.starts_with("Not shared:"), "the refusal is explained: {status}");
     }
 }
