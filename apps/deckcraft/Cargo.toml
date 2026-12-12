@@ -11,9 +11,10 @@ default-run = "deckcraft"
 workspace = true
 
 [features]
-default = []
-# The in-process collaboration room and the participants pane. Native only: the adapter is not a
-# wasm crate. Off by default, so an ordinary build is the single-user editor unchanged.
+default = ["collab"]
+# The in-process collaboration room, the participants pane and the shared live-room pump. Native
+# only. This gate commit turns it on by default so `cargo xtask ci` builds and tests it; the
+# feature keeps its ordinary off-by-default meaning for a single-user build.
 collab = ["dep:deckcraft-collab-adapter", "deckcraft-ui-egui/collab"]
 
 [dependencies]
